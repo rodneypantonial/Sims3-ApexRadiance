@@ -1,7 +1,7 @@
-0015: rewind mode for test harnesses, off unless bridge.conf sets rewindMode = True in both copies. A test host snapshots the game process and later puts its memory back; the server then returns to the D3D9 state of the snapshot, exactly or not at all. At the end of a Present the client parks with the send locks of both channels held, so no other thread of the game can send, and passes each request of the host on as one synchronous Bridge_Rewind command. At a snapshot the server copies its handle tables, the device state and every render target and depth surface, except those D3D9 leaves undefined after a Present: the back buffers of a swap chain that discards, and the depth surfaces made with Discard, for which it checks in the command stream that the game clears them before it draws with them. While the snapshot is held it defers destroys of the objects alive at it and keeps the old contents of a buffer or surface before the first write, up to rewindMaxKeptMB. On a rewind it brings back destroyed objects, lets go of new ones, puts contents, device state and data queue positions back, and reads no command until the client's process is back at the snapshot. What it cannot put back exactly makes it give the snapshot up and refuse (server/rewind_mode.h). With the option off the client makes no cooperation block, the server takes no snapshot, and each hook is one test of a flag that is never set. A rewind releases each object made since the snapshot to zero, as a destroy command does; a texture level, volume or back buffer goes with its owner. When the client is not back 60 s after a rewind the server gives the snapshot up and stops the bridge. A parked client without an Op from its host for rewindParkTimeoutSec (120) runs on. Tests: test/rtx/unit/test_rewind_server.cpp and test_rewind_device.cpp (native/remix-bridge/test-rewind.cmd); test_rewind_device first checks that a new device survives an AddRef and a Release, which needs the reference count fix of 0010.
+0015: rewind mode for test harnesses, off unless bridge.conf sets rewindMode = True in both copies. A test host snapshots the game process and later puts its memory back; the server then returns to the D3D9 state of the snapshot, exactly or not at all. At the end of a Present the client parks with the send locks of both channels held, so no other thread of the game can send, and passes each request of the host on as one synchronous Bridge_Rewind command. At a snapshot the server copies its handle tables, the device state and every render target and depth surface, except those D3D9 leaves undefined after a Present: the back buffers of a swap chain that discards, and the depth surfaces made with Discard, for which it checks in the command stream that the game clears them before it draws with them. While the snapshot is held it defers destroys of the objects alive at it and keeps the old contents of a buffer or surface before the first write, up to rewindMaxKeptMB. On a rewind it brings back destroyed objects, lets go of new ones, puts contents, device state and data queue positions back, and reads no command until the client's process is back at the snapshot. What it cannot put back exactly makes it give the snapshot up and refuse (server/rewind_mode.h). With the option off the client makes no cooperation block, the server takes no snapshot, and each hook is one test of a flag that is never set. A rewind releases each object made since the snapshot to zero, as a destroy command does; a texture level, volume or back buffer goes with its owner. When the client is not back 60 s after a rewind the server gives the snapshot up and stops the bridge. A parked client without an Op from its host for rewindParkTimeoutSec (120) runs on. Tests: test/rtx/unit/test_rewind_server.cpp and test_rewind_device.cpp (native/remix-bridge/test-rewind.cmd); test_rewind_device first checks that a new device survives an AddRef and a Release, which needs the reference count fix of 0010. Up to 8 snapshots are held at once, one per slot: the op word of the cooperation block is the Op in bits 0-7 and the slot above them (Op | slot << 8), and a word without a slot names slot 0. An Op acts on its slot only. Each slot keeps its own copies of what was written since it, its own render target copies, device state, query results and data queue positions. A rewind to one slot first keeps for every other slot what it is about to write, and an object it lets go of that another slot was taken with stays alive as that slot's destroyed object, so the other slots stay valid. rewindMaxKeptMB limits all slots together, and a reason that concerns every slot (a device made, reset or destroyed, Remix API objects, the memory limit) gives all of them up.
 Applies after 0001-0014 on NVIDIAGameWorks/dxvk-remix f35b86a (bridge/ only).
 diff --git a/bridge/src/client/d3d9_device.cpp b/bridge/src/client/d3d9_device.cpp
-index 33e64036..796e9d65 100644
+index 3450ccdb..7c0eecff 100644
 --- a/bridge/src/client/d3d9_device.cpp
 +++ b/bridge/src/client/d3d9_device.cpp
 @@ -464,7 +464,8 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::Reset(D3DPRESENT_PARAMETERS* pPresent
@@ -35,7 +35,7 @@ index 33e64036..796e9d65 100644
        break;
      }
 diff --git a/bridge/src/client/d3d9_swapchain.cpp b/bridge/src/client/d3d9_swapchain.cpp
-index a43dd2e4..7166e227 100644
+index a43dd2e4..1aa3e41e 100644
 --- a/bridge/src/client/d3d9_swapchain.cpp
 +++ b/bridge/src/client/d3d9_swapchain.cpp
 @@ -26,6 +26,9 @@
@@ -140,13 +140,13 @@ index a43dd2e4..7166e227 100644
 +      deviceLock.lock();
 +      // After a rewind there is nothing to check: what another thread sent since is undone with this process, and the
 +      // server reads no command until then.
-+      if (op != kRewind && result == S_OK && (DeviceBridge::Command::get_uid() != uid + 1 || !isQuiet<DeviceBridge>())) {
++      if (opOf(op) != kRewind && result == S_OK && (DeviceBridge::Command::get_uid() != uid + 1 || !isQuiet<DeviceBridge>())) {
 +        result = E_FAIL;
 +        Logger::warn(format_string("[Rewind] Op %u is refused: another thread sent D3D9 commands during the park.", op));
-+        if (op == kSnapshot) {
-+          // The server's snapshot no longer matches this process.
++        if (opOf(op) == kSnapshot) {
++          // The server's snapshot in this slot no longer matches this process.
 +          deviceLock.unlock();
-+          send(kDrop, uid);
++          send(kDrop | (op & ~kOpMask), uid);
 +          deviceLock.lock();
 +        }
 +      }
@@ -205,7 +205,7 @@ index a43dd2e4..7166e227 100644
      return ERROR_SEM_TIMEOUT;
    }
 diff --git a/bridge/src/server/main.cpp b/bridge/src/server/main.cpp
-index fb6c57f4..ac059ba4 100644
+index 95e22bcf..22a0fdc0 100644
 --- a/bridge/src/server/main.cpp
 +++ b/bridge/src/server/main.cpp
 @@ -24,6 +24,7 @@
@@ -224,7 +224,7 @@ index fb6c57f4..ac059ba4 100644
  #include "util_seh.h"
  #include "util_semaphore.h"
  #include "util_sharedheap.h"
-@@ -182,6 +184,57 @@ static void deserializeFromQueue(SerializableT& serializableT) {
+@@ -182,6 +184,59 @@ static void deserializeFromQueue(SerializableT& serializableT) {
  }
  }
  
@@ -235,24 +235,26 @@ index fb6c57f4..ac059ba4 100644
 +
 +static void finishRewind() {
 +  using namespace bridge_util::rewind;
-+  // Data queue positions at the snapshot of the device and module bridges, reader then writer.
-+  static size_t pos[4] = {};
-+  static uint64_t absPos[4] = {};
++  // Data queue positions at the snapshot of each slot, of the device and module bridges, reader then writer.
++  static size_t pos[kSlotCount][4] = {};
++  static uint64_t absPos[kSlotCount][4] = {};
 +  bridge_util::DataQueue* const queues[4] = {
 +    DeviceBridge::getReaderChannel().data, DeviceBridge::getWriterChannel().data,
 +    ModuleBridge::getReaderChannel().data, ModuleBridge::getWriterChannel().data,
 +  };
 +  static_assert(ReaderChannel::kReservedSpace >= (kRestoredWord + 1) * sizeof(int64_t), "The channel head has no room for kRestoredWord.");
 +  std::atomic<int64_t>& restored = DeviceBridge::getReaderChannel().serverDataPos[kRestoredWord];
-+  const uint32_t op = gRewindOp;
++  const uint32_t op = opOf(gRewindOp);
++  // A succeeded Op names a slot below kSlotCount.
++  const uint32_t slot = slotOf(gRewindOp) % kSlotCount;
 +  const bool rewound = op == kRewind && gRewindOpSucceeded;
 +  gRewindOp = 0;
 +  for (size_t i = 0; i < 4; i++) {
 +    if (op == kSnapshot && gRewindOpSucceeded) {
-+      pos[i] = queues[i]->get_pos();
-+      absPos[i] = queues[i]->get_abs_pos();
++      pos[slot][i] = queues[i]->get_pos();
++      absPos[slot][i] = queues[i]->get_abs_pos();
 +    } else if (rewound) {
-+      queues[i]->set_pos(pos[i], absPos[i]);
++      queues[i]->set_pos(pos[slot][i], absPos[slot][i]);
 +    }
 +  }
 +  if (rewound) {
@@ -282,7 +284,7 @@ index fb6c57f4..ac059ba4 100644
  static inline void safeDestroy(IUnknown* obj, uint32_t x86handle) {
    // Note: in DXVK the refcounts of non-standalone objects may go negative!
    // We need to handle such objects appropriately, even though this is not
-@@ -197,6 +250,10 @@ static inline void safeDestroy(IUnknown* obj, uint32_t x86handle) {
+@@ -197,6 +252,10 @@ static inline void safeDestroy(IUnknown* obj, uint32_t x86handle) {
    }
  #endif
  
@@ -293,7 +295,7 @@ index fb6c57f4..ac059ba4 100644
    while (obj && static_cast<LONG>(obj->Release()) > 0);
  }
  
-@@ -360,6 +417,7 @@ void ProcessDeviceCommandQueue() {
+@@ -360,6 +419,7 @@ void ProcessDeviceCommandQueue() {
  #endif
        // A Bridge_StatePacket runs this once per record with the packet's device handle and UID.
        const auto dispatch = [&](const Header& rpcHeader, const uint32_t currentUID) {
@@ -301,7 +303,7 @@ index fb6c57f4..ac059ba4 100644
        // The mother of all switch statements - every call in the D3D9 interface is mapped here...
        switch (rpcHeader.command) {
        case IDirect3D9Ex_CreateDeviceEx:
-@@ -504,6 +562,9 @@ void ProcessDeviceCommandQueue() {
+@@ -504,6 +564,9 @@ void ProcessDeviceCommandQueue() {
          const auto hresult = ((IDirect3DDevice9Ex*) pD3DDevice)->CreateDepthStencilSurfaceEx(IN Width, IN Height, IN Format, IN MultiSample, IN MultisampleQuality, IN Discard, OUT & pSurface, IN nullptr, IN Usage);
          if (SUCCEEDED(hresult)) {
            gpD3DResources[pHandle] = pSurface;
@@ -311,7 +313,7 @@ index fb6c57f4..ac059ba4 100644
          }
          assert(SUCCEEDED(hresult));
          SEND_OPTIONAL_CREATE_FUNCTION_SERVER_RESPONSE(hresult, currentUID);
-@@ -942,6 +1003,9 @@ void ProcessDeviceCommandQueue() {
+@@ -942,6 +1005,9 @@ void ProcessDeviceCommandQueue() {
          const auto hresult = pD3DDevice->CreateDepthStencilSurface(IN Width, IN Height, IN Format, IN MultiSample, IN MultisampleQuality, IN Discard, OUT & pSurface, IN nullptr);
          if (SUCCEEDED(hresult)) {
            gpD3DResources[pHandle] = pSurface;
@@ -321,7 +323,7 @@ index fb6c57f4..ac059ba4 100644
          }
          assert(SUCCEEDED(hresult));
          SEND_OPTIONAL_CREATE_FUNCTION_SERVER_RESPONSE(hresult, currentUID);
-@@ -960,6 +1024,7 @@ void ProcessDeviceCommandQueue() {
+@@ -960,6 +1026,7 @@ void ProcessDeviceCommandQueue() {
          const auto& pDestinationSurface = (IDirect3DSurface9*) gpD3DResources[pDestHandle];
          assert(pDestinationSurface != nullptr);
          if (pSourceSurface != nullptr && pDestinationSurface != nullptr) {
@@ -329,7 +331,7 @@ index fb6c57f4..ac059ba4 100644
            hresult = pD3DDevice->UpdateSurface(IN pSourceSurface, IN pSourceRect, IN pDestinationSurface, IN pDestPoint);
            assert(SUCCEEDED(hresult));
          }
-@@ -977,6 +1042,7 @@ void ProcessDeviceCommandQueue() {
+@@ -977,6 +1044,7 @@ void ProcessDeviceCommandQueue() {
          const auto& pDestinationTexture = (IDirect3DBaseTexture9*) gpD3DResources[pDestinationTextureHandle];
          assert(pDestinationTexture != nullptr);
          if (pSourceTexture != nullptr && pDestinationTexture != nullptr) {
@@ -337,7 +339,7 @@ index fb6c57f4..ac059ba4 100644
            hresult = pD3DDevice->UpdateTexture(IN pSourceTexture, IN pDestinationTexture);
            assert(SUCCEEDED(hresult));
          }
-@@ -990,6 +1056,7 @@ void ProcessDeviceCommandQueue() {
+@@ -990,6 +1058,7 @@ void ProcessDeviceCommandQueue() {
          PULL_HND(pDestSurfaceHandle);
          const auto& pRenderTarget = (IDirect3DSurface9*) gpD3DResources[pRenderTargetHandle];
          const auto& pDestSurface = (IDirect3DSurface9*) gpD3DResources[pDestSurfaceHandle];
@@ -345,7 +347,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pD3DDevice->GetRenderTargetData(IN pRenderTarget, IN pDestSurface);
          hresult = ReturnSurfaceDataToClient(pDestSurface, hresult, currentUID);
          assert(SUCCEEDED(hresult));
-@@ -1002,6 +1069,7 @@ void ProcessDeviceCommandQueue() {
+@@ -1002,6 +1071,7 @@ void ProcessDeviceCommandQueue() {
          PULL_HND(pDestSurfaceHandle);
          const auto& pDestSurface = (IDirect3DSurface9*) gpD3DResources[pDestSurfaceHandle];
          IDirect3DSurface9* pBackbuffer = nullptr;
@@ -353,7 +355,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pD3DDevice->GetFrontBufferData(IN iSwapChain, IN pDestSurface);
          hresult = ReturnSurfaceDataToClient(pDestSurface, hresult, currentUID);
          assert(SUCCEEDED(hresult));
-@@ -1017,6 +1085,7 @@ void ProcessDeviceCommandQueue() {
+@@ -1017,6 +1087,7 @@ void ProcessDeviceCommandQueue() {
          PULL(D3DTEXTUREFILTERTYPE, Filter);
          const auto& pSourceSurface = (IDirect3DSurface9*) gpD3DResources[pSourceHandle];
          const auto& pDestSurface = (IDirect3DSurface9*) gpD3DResources[pDestHandle];
@@ -361,7 +363,7 @@ index fb6c57f4..ac059ba4 100644
          const auto hresult = pD3DDevice->StretchRect(IN pSourceSurface, IN pSourceRect, IN pDestSurface, IN pDestRect, IN Filter);
          assert(SUCCEEDED(hresult));
          SEND_OPTIONAL_SERVER_RESPONSE(hresult, currentUID);
-@@ -1029,6 +1098,7 @@ void ProcessDeviceCommandQueue() {
+@@ -1029,6 +1100,7 @@ void ProcessDeviceCommandQueue() {
          PULL_OBJ(RECT, pRect);
          PULL_OBJ(D3DCOLOR, color);
          const auto& pSurface = (IDirect3DSurface9*) gpD3DResources[pHandle];
@@ -369,7 +371,7 @@ index fb6c57f4..ac059ba4 100644
          const auto hresult = pD3DDevice->ColorFill(IN pSurface, IN pRect, IN * color);
          assert(SUCCEEDED(hresult));
          SEND_OPTIONAL_SERVER_RESPONSE(hresult, currentUID);
-@@ -1140,6 +1210,7 @@ void ProcessDeviceCommandQueue() {
+@@ -1145,6 +1217,7 @@ void ProcessDeviceCommandQueue() {
          PULL_DATA(sizeof(D3DRECT) * Count, pRects);
          D3DCOLOR* Color = nullptr;
          PULL_DATA(sizeof(D3DCOLOR), Color);
@@ -377,7 +379,7 @@ index fb6c57f4..ac059ba4 100644
          const auto hresult = pD3DDevice->Clear(Count, pRects, Flags, *Color, *Z, Stencil);
          assert(SUCCEEDED(hresult));
          SEND_OPTIONAL_SERVER_RESPONSE(hresult, currentUID);
-@@ -2019,6 +2090,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2029,6 +2102,7 @@ void ProcessDeviceCommandQueue() {
          PULL(DWORD, LODNew);
          const auto& pResource = gpD3DResources[pHandle];
          if (pResource != nullptr) {
@@ -385,7 +387,7 @@ index fb6c57f4..ac059ba4 100644
            ((IDirect3DBaseTexture9*) pResource)->SetLOD(LODNew);
          }
          assert(pResource != nullptr);
-@@ -2035,6 +2107,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2045,6 +2119,7 @@ void ProcessDeviceCommandQueue() {
          PULL(D3DTEXTUREFILTERTYPE, FilterType);
          const auto& pResource = gpD3DResources[pHandle];
          if (pResource != nullptr) {
@@ -393,7 +395,7 @@ index fb6c57f4..ac059ba4 100644
            hresult = ((IDirect3DBaseTexture9*) pResource)->SetAutoGenFilterType(FilterType);
            SEND_OPTIONAL_SERVER_RESPONSE(hresult, currentUID);
          }
-@@ -2249,6 +2322,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2259,6 +2334,7 @@ void ProcessDeviceCommandQueue() {
          const auto& pVolumeTexture = (IDirect3DVolumeTexture9*) gpD3DResources[pHandle];
          // Now lock the box so we can copy the data into it
          D3DLOCKED_BOX pLockedVolume;
@@ -401,7 +403,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pVolumeTexture->LockBox(IN Level, IN & pLockedVolume, IN pBox, IN Flags);
          assert(S_OK == hresult);
          // Copy the data over
-@@ -2473,6 +2547,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2483,6 +2559,7 @@ void ProcessDeviceCommandQueue() {
  
          // Now lock the buffer so we can copy the data into it
          void* pbData = nullptr;
@@ -409,7 +411,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pVertexBuffer->Lock(IN OffsetToLock, IN SizeToLock, IN & pbData, IN Flags);
          assert(S_OK == hresult);
          if (SUCCEEDED(hresult) && pbData != nullptr) {
-@@ -2573,6 +2648,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2583,6 +2660,7 @@ void ProcessDeviceCommandQueue() {
  
          // Now lock the buffer so we can copy the data into it
          void* pbData = nullptr;
@@ -417,7 +419,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pIndexBuffer->Lock(IN OffsetToLock, IN SizeToLock, IN & pbData, IN Flags);
          assert(S_OK == hresult);
          if (SUCCEEDED(hresult) && pbData != nullptr) {
-@@ -2676,6 +2752,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2691,6 +2769,7 @@ void ProcessDeviceCommandQueue() {
            if (pSurface == nullptr) {
              break;
            }
@@ -425,7 +427,7 @@ index fb6c57f4..ac059ba4 100644
            D3DLOCKED_RECT lockedRect;
            auto hresult = pSurface->LockRect(OUT & lockedRect, IN pRect, IN Flags);
            assert(S_OK == hresult);
-@@ -2707,6 +2784,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2722,6 +2801,7 @@ void ProcessDeviceCommandQueue() {
              gPendingSurfaceLocks.erase(stale);
            }
            if (pSurface != nullptr) {
@@ -433,7 +435,7 @@ index fb6c57f4..ac059ba4 100644
              D3DLOCKED_RECT lockedRect;
              const auto hresult = pSurface->LockRect(OUT & lockedRect, IN pRect, IN Flags);
              assert(S_OK == hresult);
-@@ -2810,6 +2888,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2825,6 +2905,7 @@ void ProcessDeviceCommandQueue() {
          const auto& pVolume = gpD3DVolumes[pHandle];
          // Now lock the box so we can copy the data into it
          D3DLOCKED_BOX pLockedVolume;
@@ -441,7 +443,7 @@ index fb6c57f4..ac059ba4 100644
          auto hresult = pVolume->LockBox(IN & pLockedVolume, IN pBox, IN Flags);
          assert(S_OK == hresult);
          // Copy the data over
-@@ -2870,6 +2949,7 @@ void ProcessDeviceCommandQueue() {
+@@ -2885,6 +2966,7 @@ void ProcessDeviceCommandQueue() {
          GET_HND(pHandle);
          PULL(DWORD, dwIssueFlags);
          const auto pQuery = gpD3DQuery[pHandle];
@@ -449,7 +451,7 @@ index fb6c57f4..ac059ba4 100644
          const HRESULT hresult = (pQuery != nullptr) ? pQuery->Issue(dwIssueFlags) : D3DERR_INVALIDCALL;
          SEND_OPTIONAL_SERVER_RESPONSE(hresult, currentUID);
          break;
-@@ -2882,7 +2962,8 @@ void ProcessDeviceCommandQueue() {
+@@ -2897,7 +2979,8 @@ void ProcessDeviceCommandQueue() {
          const auto pQuery = gpD3DQuery[pHandle];
          std::vector<uint8_t> data(dwSize);
          void* pData = dwSize > 0 ? data.data() : nullptr;
@@ -459,7 +461,7 @@ index fb6c57f4..ac059ba4 100644
  
          if (Commands::IsAsyncResult(rpcHeader.flags)) {
            // The sequence number is published after the result.
-@@ -2954,6 +3035,34 @@ void ProcessDeviceCommandQueue() {
+@@ -2969,6 +3052,34 @@ void ProcessDeviceCommandQueue() {
          SharedHeap::deallocate(allocId);
          break;
        }
@@ -494,7 +496,7 @@ index fb6c57f4..ac059ba4 100644
        case Bridge_UnlinkResource:
        {
          GET_HND(pHandle);
-@@ -3400,6 +3509,10 @@ void ProcessDeviceCommandQueue() {
+@@ -3415,6 +3526,10 @@ void ProcessDeviceCommandQueue() {
        }
      }
  
@@ -519,10 +521,10 @@ index 908d93fb..4d418be8 100644
  ])
 diff --git a/bridge/src/server/rewind_mode.h b/bridge/src/server/rewind_mode.h
 new file mode 100644
-index 00000000..57555437
+index 00000000..8699daee
 --- /dev/null
 +++ b/bridge/src/server/rewind_mode.h
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1381 @@
 +#pragma once
 +
 +// Rewind mode, server side (util_rewind.h): what the server keeps while a snapshot is held and how it returns to it.
@@ -530,6 +532,10 @@ index 00000000..57555437
 +//
 +// Every function returns at its first test unless a snapshot is held, and none is taken while the mode is off.
 +// A rewind is exact or it does not happen: whatever cannot be put back makes the snapshot refuse, before anything changes.
++//
++// Up to kSlotCount snapshots are held at once, one per slot, and a rewind to one leaves the others valid. Each slot
++// keeps its own copies of what was written since it was taken. A write by a rewind counts as a write for every other
++// slot, and an object a rewind lets go of that another slot holds stays alive for that slot as a destroyed object.
 +
 +#include <d3d9.h>
 +
@@ -560,7 +566,7 @@ index 00000000..57555437
 +  using bridge_util::Logger;
 +  using bridge_util::format_string;
 +
-+  // Bytes a held snapshot may keep alive: kept contents and destroyed objects. Past it the snapshot is given up.
++  // Bytes the held snapshots together may keep alive: kept contents and destroyed objects. Past it all are given up.
 +  inline size_t gMaxKeptBytes = size_t(1) << 30;
 +  // The kept bytes are logged each time they grow by this much.
 +  constexpr size_t kLogStepBytes = size_t(128) << 20;
@@ -625,7 +631,8 @@ index 00000000..57555437
 +    decltype(gpD3DQuery) queries;
 +    // Every object alive at the snapshot. A destroy of one of them is deferred, so a rewind can bring it back.
 +    std::unordered_set<IUnknown*> objects;
-+    // Deferred destroys, with the size each one keeps alive.
++    // Deferred destroys, with the size each one keeps alive. Another slot may hold the same object as its own tombstone:
++    // it is released once no slot holds it.
 +    std::unordered_map<IUnknown*, size_t> tombstones;
 +    // What a buffer or surface held at the snapshot. Each entry holds a reference.
 +    // Render targets and depth surfaces are copied at the snapshot, the rest before the first write after it.
@@ -636,58 +643,105 @@ index 00000000..57555437
 +    // The command stream has to show that the game does not need a copy: watchDraw gives the snapshot up at a draw
 +    // that could read one before a Clear has defined what the draw reads.
 +    std::unordered_map<IDirect3DSurface9*, UndefinedDepth> discardedDepth;
-+    // The same surfaces as long as a part of them is still undefined.
++    // The same surfaces as long as a part of them is still undefined, in the run since this snapshot or the last rewind
++    // to it. A rewind to another slot ends that run, which empties it.
 +    std::unordered_map<IDirect3DSurface9*, UndefinedDepth> undefinedDepth;
-+    // The bound depth surface may have changed, so the next draw looks at it.
-+    bool depthBindingChanged = false;
-+    // The bound depth surface is in undefinedDepth, so every draw looks at it.
-+    bool depthBoundUndefined = false;
 +    std::unordered_map<uint32_t, DeviceState> deviceStates;
 +    // SetLOD and SetAutoGenFilterType values at the snapshot of the textures that had one set after it.
 +    std::unordered_map<IDirect3DBaseTexture9*, std::pair<DWORD, D3DTEXTUREFILTERTYPE>> textureSettings;
 +    // Results at the snapshot of the queries that had one, and the queries whose result was still on its way.
 +    std::unordered_map<IDirect3DQuery9*, std::vector<uint8_t>> queryResults;
 +    std::unordered_set<IDirect3DQuery9*> queriesPending;
-+    // Queries issued again since the snapshot. After a rewind queryAnswers gives them their old result back.
++    // Queries issued again since the snapshot. After a rewind gQueryAnswers gives them their old result back.
 +    std::unordered_set<IDirect3DQuery9*> queriesIssued;
 +    // Sources of UpdateTexture since the snapshot. UpdateTexture copies only what is marked dirty in its source and
 +    // clears the marks, which a rewind cannot read or put back, so it marks these sources dirty as a whole.
 +    std::unordered_set<IDirect3DBaseTexture9*> updateSources;
-+    std::unordered_map<IDirect3DQuery9*, std::vector<uint8_t>> queryAnswers;
 +    size_t savedBytes = 0;
 +    size_t tombstoneBytes = 0;
-+    size_t loggedBytes = 0;
 +    uint32_t notRestored = 0;
 +  };
 +
-+  inline Snapshot gSnapshot;
++  inline Snapshot gSlots[bridge_util::rewind::kSlotCount];
++  // Slot 0, the snapshot of an op word without a slot.
++  inline Snapshot& gSnapshot = gSlots[0];
 +
++  // Bytes of the destroyed objects that some slot keeps alive, each counted once.
++  inline size_t gTombstoneBytes = 0;
++  inline size_t gLoggedBytes = 0;
++  // Set while a rewind runs, which must not give up the slot it returns to part-way. The limit is applied after it.
++  inline bool gApplying = false;
++  // The bound depth surface may have changed, so the next draw looks at it.
++  inline bool gDepthBindingChanged = false;
++  // The bound depth surface is in the undefinedDepth of a slot, so every draw looks at it.
++  inline bool gDepthBoundUndefined = false;
++  // Results of the last rewind's slot for the queries issued since it. A query answers with its result until it is issued again.
++  inline std::unordered_map<IDirect3DQuery9*, std::vector<uint8_t>> gQueryAnswers;
++
++  inline bool held(const Snapshot& snapshot) {
++    return snapshot.state == State::Held;
++  }
++
++  // Returns true when any slot holds a snapshot.
 +  inline bool held() {
-+    return gSnapshot.state == State::Held;
++    for (const Snapshot& snapshot : gSlots) {
++      if (held(snapshot)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  inline uint32_t slotIndex(const Snapshot& snapshot) {
++    return static_cast<uint32_t>(&snapshot - gSlots);
++  }
++
++  template<typename Fn>
++  inline void forEachHeld(Fn&& fn) {
++    for (Snapshot& snapshot : gSlots) {
++      if (held(snapshot)) {
++        fn(snapshot);
++      }
++    }
++  }
++
++  template<typename Fn>
++  inline void forEachMap(Snapshot& snapshot, Fn&& fn) {
++    fn(gpD3DDevices, snapshot.devices);
++    fn(gpD3DResources, snapshot.resources);
++    fn(gpD3DVolumes, snapshot.volumes);
++    fn(gpD3DVertexDeclarations, snapshot.vertexDeclarations);
++    fn(gpD3DStateBlocks, snapshot.stateBlocks);
++    fn(gpD3DVertexShaders, snapshot.vertexShaders);
++    fn(gpD3DPixelShaders, snapshot.pixelShaders);
++    fn(gpD3DSwapChains, snapshot.swapChains);
++    fn(gpD3DQuery, snapshot.queries);
 +  }
 +
 +  template<typename Fn>
 +  inline void forEachMap(Fn&& fn) {
-+    fn(gpD3DDevices, gSnapshot.devices);
-+    fn(gpD3DResources, gSnapshot.resources);
-+    fn(gpD3DVolumes, gSnapshot.volumes);
-+    fn(gpD3DVertexDeclarations, gSnapshot.vertexDeclarations);
-+    fn(gpD3DStateBlocks, gSnapshot.stateBlocks);
-+    fn(gpD3DVertexShaders, gSnapshot.vertexShaders);
-+    fn(gpD3DPixelShaders, gSnapshot.pixelShaders);
-+    fn(gpD3DSwapChains, gSnapshot.swapChains);
-+    fn(gpD3DQuery, gSnapshot.queries);
++    forEachMap(gSnapshot, fn);
 +  }
 +
-+  // Frees everything the snapshot keeps alive, the deferred destroys included, and forgets the snapshot.
-+  inline void release() {
-+    for (auto& [pObj, saved] : gSnapshot.saved) {
++  // Returns true when a held slot other than skip holds the object as a tombstone.
++  inline bool tombstoneElsewhere(const Snapshot* pSkip, IUnknown* pObj) {
++    for (const Snapshot& other : gSlots) {
++      if (&other != pSkip && held(other) && other.tombstones.count(pObj) != 0) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Frees everything the slot keeps alive, the deferred destroys no other slot holds included, and forgets the snapshot.
++  inline void release(Snapshot& snapshot) {
++    for (auto& [pObj, saved] : snapshot.saved) {
 +      if (saved.pCopy != nullptr) {
 +        saved.pCopy->Release();
 +      }
 +      pObj->Release();
 +    }
-+    for (auto& [handle, state] : gSnapshot.deviceStates) {
++    for (auto& [handle, state] : snapshot.deviceStates) {
 +      if (state.pBlock != nullptr) {
 +        state.pBlock->Release();
 +      }
@@ -700,11 +754,34 @@ index 00000000..57555437
 +        state.pDepthStencil->Release();
 +      }
 +    }
-+    for (auto& [pObj, size] : gSnapshot.tombstones) {
++    for (auto& [pObj, size] : snapshot.tombstones) {
++      if (tombstoneElsewhere(&snapshot, pObj)) {
++        continue;
++      }
++      gTombstoneBytes -= size;
 +      gDiscardSurfaces.erase(pObj);
 +      while (static_cast<LONG>(pObj->Release()) > 0);
 +    }
-+    gSnapshot = Snapshot();
++    snapshot = Snapshot();
++  }
++
++  // Releases every slot.
++  inline void release() {
++    for (Snapshot& snapshot : gSlots) {
++      release(snapshot);
++    }
++    gTombstoneBytes = 0;
++    gQueryAnswers.clear();
++  }
++
++  // Forgets every slot without releasing anything, for tests that start over with new objects.
++  inline void clear() {
++    for (Snapshot& snapshot : gSlots) {
++      snapshot = Snapshot();
++    }
++    gTombstoneBytes = 0;
++    gLoggedBytes = 0;
++    gQueryAnswers.clear();
 +  }
 +
 +  // Runs when an object is destroyed for real.
@@ -714,22 +791,34 @@ index 00000000..57555437
 +    }
 +  }
 +
-+  // Gives the snapshot up. Callers must not touch what the snapshot kept afterwards.
-+  inline void refuse(const std::string& reason) {
-+    if (!held()) {
++  // Gives the slot's snapshot up. Callers must not touch what the slot kept afterwards.
++  inline void refuse(Snapshot& snapshot, const std::string& reason) {
++    if (!held(snapshot)) {
 +      return;
 +    }
-+    release();
-+    gSnapshot.state = State::Refused;
-+    gSnapshot.reason = reason;
-+    Logger::warn(format_string("[Rewind] The snapshot is given up, a rewind to it is refused: %s", reason.c_str()));
++    release(snapshot);
++    snapshot.state = State::Refused;
++    snapshot.reason = reason;
++    const uint32_t slot = slotIndex(snapshot);
++    Logger::warn(slot == 0
++      ? format_string("[Rewind] The snapshot is given up, a rewind to it is refused: %s", reason.c_str())
++      : format_string("[Rewind] The snapshot in slot %u is given up, a rewind to it is refused: %s", slot, reason.c_str()));
++  }
++
++  // Gives every held snapshot up.
++  inline void refuse(const std::string& reason) {
++    forEachHeld([&](Snapshot& snapshot) {
++      refuse(snapshot, reason);
++    });
 +  }
 +
 +  // Ends rewind mode for this run: every later Op is answered with E_ABORT, and the host has to end the game.
 +  inline void fail(const std::string& reason) {
 +    release();
-+    gSnapshot.state = State::Failed;
-+    gSnapshot.reason = reason;
++    for (Snapshot& snapshot : gSlots) {
++      snapshot.state = State::Failed;
++      snapshot.reason = reason;
++    }
 +    Logger::err(format_string("[Rewind] %s", reason.c_str()));
 +  }
 +
@@ -830,20 +919,47 @@ index 00000000..57555437
 +
 +  // Applies the memory limit after the kept bytes grew.
 +  inline void account() {
-+    const size_t kept = gSnapshot.savedBytes + gSnapshot.tombstoneBytes;
++    if (gApplying) {
++      return;
++    }
++    size_t savedBytes = 0;
++    for (const Snapshot& snapshot : gSlots) {
++      savedBytes += snapshot.savedBytes;
++    }
++    const size_t kept = savedBytes + gTombstoneBytes;
 +    if (kept > gMaxKeptBytes) {
 +      refuse(format_string("it keeps %zu MB alive (%zu MB of contents, %zu MB of destroyed objects), the limit is %zu MB (rewindMaxKeptMB)",
-+                           kept >> 20, gSnapshot.savedBytes >> 20, gSnapshot.tombstoneBytes >> 20, gMaxKeptBytes >> 20));
-+    } else if (kept >= gSnapshot.loggedBytes + kLogStepBytes) {
-+      gSnapshot.loggedBytes = kept;
-+      Logger::info(format_string("[Rewind] The snapshot keeps %zu MB of contents and %zu MB of destroyed objects alive, the limit is %zu MB.",
-+                                 gSnapshot.savedBytes >> 20, gSnapshot.tombstoneBytes >> 20, gMaxKeptBytes >> 20));
++                           kept >> 20, savedBytes >> 20, gTombstoneBytes >> 20, gMaxKeptBytes >> 20));
++    } else if (kept >= gLoggedBytes + kLogStepBytes) {
++      gLoggedBytes = kept;
++      Logger::info(format_string("[Rewind] The snapshots keep %zu MB of contents and %zu MB of destroyed objects alive, the limit is %zu MB.",
++                                 savedBytes >> 20, gTombstoneBytes >> 20, gMaxKeptBytes >> 20));
 +    }
 +  }
 +
-+  // Returns true when the object was alive at the snapshot. Its destroy is then deferred, and the caller leaves it alone.
++  // Makes a destroyed object, which is no longer in the tables, a tombstone of each held slot it was alive at, except skip.
++  // Returns false when no such slot exists: the caller then destroys it.
++  inline bool bury(IUnknown* pObj, const size_t size, const Snapshot* pSkip) {
++    bool kept = false;
++    const bool counted = tombstoneElsewhere(nullptr, pObj);
++    forEachHeld([&](Snapshot& snapshot) {
++      if (&snapshot == pSkip || snapshot.objects.count(pObj) == 0) {
++        return;
++      }
++      if (snapshot.tombstones.emplace(pObj, size).second) {
++        snapshot.tombstoneBytes += size;
++      }
++      kept = true;
++    });
++    if (kept && !counted) {
++      gTombstoneBytes += size;
++    }
++    return kept;
++  }
++
++  // Returns true when the object was alive at a held snapshot. Its destroy is then deferred, and the caller leaves it alone.
 +  inline bool keeps(IUnknown* pObj, const uint32_t handle) {
-+    if (!held() || pObj == nullptr || gSnapshot.objects.count(pObj) == 0) {
++    if (!held() || pObj == nullptr) {
 +      return false;
 +    }
 +    size_t size = 0;
@@ -851,10 +967,10 @@ index 00000000..57555437
 +    if (resource != gpD3DResources.end() && resource->second == pObj) {
 +      size = approxSize(resource->second);
 +    }
-+    if (gSnapshot.tombstones.emplace(pObj, size).second) {
-+      gSnapshot.tombstoneBytes += size;
-+      account();
++    if (!bury(pObj, size, nullptr)) {
++      return false;
 +    }
++    account();
 +    return true;
 +  }
 +
@@ -891,28 +1007,42 @@ index 00000000..57555437
 +    IDirect3DDevice9* const pDevice = device->second;
 +    IDirect3DSurface9* pDepthStencil = nullptr;
 +    pDevice->GetDepthStencilSurface(&pDepthStencil);
-+    const auto undefined = gSnapshot.undefinedDepth.find(pDepthStencil);
 +    if (pDepthStencil != nullptr) {
 +      pDepthStencil->Release();
 +    }
 +    // With several devices the flags cannot tell whose binding changed, so every draw looks.
-+    gSnapshot.depthBindingChanged = gpD3DDevices.size() > 1;
-+    gSnapshot.depthBoundUndefined = undefined != gSnapshot.undefinedDepth.end();
-+    if (!gSnapshot.depthBoundUndefined) {
-+      return;
-+    }
++    gDepthBindingChanged = gpD3DDevices.size() > 1;
++    gDepthBoundUndefined = false;
 +    DWORD depthTest = D3DZB_FALSE;
 +    DWORD stencilTest = FALSE;
-+    pDevice->GetRenderState(D3DRS_ZENABLE, &depthTest);
-+    pDevice->GetRenderState(D3DRS_STENCILENABLE, &stencilTest);
-+    if ((depthTest != D3DZB_FALSE && !contains(undefined->second.cleared, drawArea(pDevice))) || (stencilTest && undefined->second.stencil)) {
-+      refuse("the game drew with a depth surface made with Discard before clearing it, and the snapshot holds no copy of it");
-+    }
++    bool looked = false;
++    forEachHeld([&](Snapshot& snapshot) {
++      const auto undefined = snapshot.undefinedDepth.find(pDepthStencil);
++      if (undefined == snapshot.undefinedDepth.end()) {
++        return;
++      }
++      gDepthBoundUndefined = true;
++      if (!looked) {
++        pDevice->GetRenderState(D3DRS_ZENABLE, &depthTest);
++        pDevice->GetRenderState(D3DRS_STENCILENABLE, &stencilTest);
++        looked = true;
++      }
++      if ((depthTest != D3DZB_FALSE && !contains(undefined->second.cleared, drawArea(pDevice))) || (stencilTest && undefined->second.stencil)) {
++        refuse(snapshot, "the game drew with a depth surface made with Discard before clearing it, and the snapshot holds no copy of it");
++      }
++    });
 +  }
 +
 +  // Runs before a Clear. A Clear without rectangles defines the depth it covers in the bound depth surface.
 +  inline void noteClear(IDirect3DDevice9* pDevice, const DWORD count, const DWORD flags) {
-+    if (!held() || gSnapshot.undefinedDepth.empty() || pDevice == nullptr || count != 0 || (flags & D3DCLEAR_ZBUFFER) == 0) {
++    if (!held() || pDevice == nullptr || count != 0 || (flags & D3DCLEAR_ZBUFFER) == 0) {
++      return;
++    }
++    bool watched = false;
++    forEachHeld([&](Snapshot& snapshot) {
++      watched |= !snapshot.undefinedDepth.empty();
++    });
++    if (!watched) {
 +      return;
 +    }
 +    IDirect3DSurface9* pDepthStencil = nullptr;
@@ -920,9 +1050,13 @@ index 00000000..57555437
 +    if (pDepthStencil == nullptr) {
 +      return;
 +    }
-+    const auto undefined = gSnapshot.undefinedDepth.find(pDepthStencil);
 +    D3DSURFACE_DESC desc = {};
-+    if (undefined != gSnapshot.undefinedDepth.end() && SUCCEEDED(pDepthStencil->GetDesc(&desc))) {
++    const bool described = SUCCEEDED(pDepthStencil->GetDesc(&desc));
++    forEachHeld([&](Snapshot& snapshot) {
++      const auto undefined = snapshot.undefinedDepth.find(pDepthStencil);
++      if (undefined == snapshot.undefinedDepth.end() || !described) {
++        return;
++      }
 +      const RECT area = drawArea(pDevice);
 +      const RECT whole = { 0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height) };
 +      // One rectangle is kept. A Clear beside it replaces it, which only makes the check stricter.
@@ -933,10 +1067,10 @@ index 00000000..57555437
 +        undefined->second.stencil = false;
 +      }
 +      if (contains(undefined->second.cleared, whole) && !undefined->second.stencil) {
-+        gSnapshot.undefinedDepth.erase(undefined);
++        snapshot.undefinedDepth.erase(undefined);
 +      }
-+      gSnapshot.depthBindingChanged = true;
-+    }
++      gDepthBindingChanged = true;
++    });
 +    pDepthStencil->Release();
 +  }
 +
@@ -949,13 +1083,13 @@ index 00000000..57555437
 +    const D3D9Command command = header.command;
 +    switch (command) {
 +    case IDirect3DDevice9Ex_SetDepthStencilSurface:
-+      gSnapshot.depthBindingChanged = true;
++      gDepthBindingChanged = true;
 +      break;
 +    case IDirect3DDevice9Ex_DrawPrimitive:
 +    case IDirect3DDevice9Ex_DrawIndexedPrimitive:
 +    case IDirect3DDevice9Ex_DrawPrimitiveUP:
 +    case IDirect3DDevice9Ex_DrawIndexedPrimitiveUP:
-+      if (gSnapshot.depthBindingChanged || gSnapshot.depthBoundUndefined) {
++      if (gDepthBindingChanged || gDepthBoundUndefined) {
 +        watchDraw(header.pHandle);
 +      }
 +      break;
@@ -973,7 +1107,9 @@ index 00000000..57555437
 +    case IDirect3DDevice9Ex_SetCursorPosition:
 +    case IDirect3DDevice9Ex_ShowCursor:
 +      // The cursor follows the mouse, which no rewind moves back. Counted for the host.
-+      ++gSnapshot.notRestored;
++      forEachHeld([](Snapshot& snapshot) {
++        ++snapshot.notRestored;
++      });
 +      break;
 +    default:
 +      if (command >= RemixApi_CreateMaterial && command <= Bridge_SharedHeap_Dealloc) {
@@ -983,35 +1119,43 @@ index 00000000..57555437
 +    }
 +  }
 +
-+  inline void store(IUnknown* pObj, const Kind kind, const void* pData, const size_t size) {
-+    Saved& saved = gSnapshot.saved[pObj];
++  inline void store(Snapshot& snapshot, IUnknown* pObj, const Kind kind, const void* pData, const size_t size) {
++    Saved& saved = snapshot.saved[pObj];
 +    saved.kind = kind;
 +    saved.size = size;
 +    saved.bytes.assign(static_cast<const uint8_t*>(pData), static_cast<const uint8_t*>(pData) + size);
-+    gSnapshot.savedBytes += size;
++    snapshot.savedBytes += size;
 +    pObj->AddRef();
 +    account();
 +  }
 +
-+  // Keeps what a buffer holds before the first upload after the snapshot.
++  // Keeps what a buffer holds before the first upload after the snapshot, for one slot.
 +  template<typename BufferT, typename DescT>
-+  inline void keepBuffer(BufferT* pBuffer, const Kind kind) {
-+    if (!held() || pBuffer == nullptr || gSnapshot.objects.count(pBuffer) == 0 || gSnapshot.saved.count(pBuffer) != 0) {
++  inline void keepBuffer(Snapshot& snapshot, BufferT* pBuffer, const Kind kind) {
++    if (!held(snapshot) || pBuffer == nullptr || snapshot.objects.count(pBuffer) == 0 || snapshot.saved.count(pBuffer) != 0) {
 +      return;
 +    }
 +    DescT desc;
 +    void* pData = nullptr;
 +    if (FAILED(pBuffer->GetDesc(&desc)) || FAILED(pBuffer->Lock(0, 0, &pData, D3DLOCK_READONLY)) || pData == nullptr) {
-+      refuse("a buffer written after the snapshot could not be read first");
++      refuse(snapshot, "a buffer written after the snapshot could not be read first");
 +      return;
 +    }
-+    store(pBuffer, kind, pData, desc.Size);
++    store(snapshot, pBuffer, kind, pData, desc.Size);
 +    pBuffer->Unlock();
 +  }
 +
++  // Keeps what a buffer holds before the first upload after each held snapshot.
++  template<typename BufferT, typename DescT>
++  inline void keepBuffer(BufferT* pBuffer, const Kind kind) {
++    forEachHeld([&](Snapshot& snapshot) {
++      keepBuffer<BufferT, DescT>(snapshot, pBuffer, kind);
++    });
++  }
++
 +  // Copies a render target or depth surface on the device. Runs at the snapshot only: later the contents are no longer the snapshot's.
-+  inline void keepTarget(IDirect3DSurface9* pSurface) {
-+    if (!held() || pSurface == nullptr || gSnapshot.saved.count(pSurface) != 0 || gSnapshot.discarded.count(pSurface) != 0) {
++  inline void keepTarget(Snapshot& snapshot, IDirect3DSurface9* pSurface) {
++    if (!held(snapshot) || pSurface == nullptr || snapshot.saved.count(pSurface) != 0 || snapshot.discarded.count(pSurface) != 0) {
 +      return;
 +    }
 +    D3DSURFACE_DESC desc = {};
@@ -1024,7 +1168,7 @@ index 00000000..57555437
 +      const DWORD format = static_cast<DWORD>(desc.Format);
 +      undefined.stencil = format == D3DFMT_D24S8 || format == D3DFMT_D24X4S4 || format == D3DFMT_D15S1 ||
 +                          format == D3DFMT_D24FS8 || format == MAKEFOURCC('I', 'N', 'T', 'Z');
-+      gSnapshot.discardedDepth.emplace(pSurface, undefined);
++      snapshot.discardedDepth.emplace(pSurface, undefined);
 +      return;
 +    }
 +    if (SUCCEEDED(hresult) && static_cast<DWORD>(desc.Format) == MAKEFOURCC('N', 'U', 'L', 'L')) {
@@ -1033,7 +1177,7 @@ index 00000000..57555437
 +    }
 +    if (SUCCEEDED(hresult) && desc.MultiSampleType != D3DMULTISAMPLE_NONE) {
 +      // A copy between multisampled surfaces may resolve them, which loses the samples.
-+      refuse(format_string("a multisampled %ux%u %s cannot be copied exactly", desc.Width, desc.Height,
++      refuse(snapshot, format_string("a multisampled %ux%u %s cannot be copied exactly", desc.Width, desc.Height,
 +                           (desc.Usage & D3DUSAGE_DEPTHSTENCIL) ? "depth surface" : "render target"));
 +      return;
 +    }
@@ -1055,22 +1199,22 @@ index 00000000..57555437
 +      if (pCopy != nullptr) {
 +        pCopy->Release();
 +      }
-+      refuse(format_string("a %ux%u %s of format %d could not be copied (0x%08lx)", desc.Width, desc.Height,
++      refuse(snapshot, format_string("a %ux%u %s of format %d could not be copied (0x%08lx)", desc.Width, desc.Height,
 +                           (desc.Usage & D3DUSAGE_DEPTHSTENCIL) ? "depth surface" : "render target",
 +                           static_cast<int>(desc.Format), static_cast<unsigned long>(hresult)));
 +      return;
 +    }
-+    Saved& saved = gSnapshot.saved[pSurface];
++    Saved& saved = snapshot.saved[pSurface];
 +    saved.kind = Kind::Target;
 +    saved.pCopy = pCopy;
 +    saved.size = approxSize(desc.Width, desc.Height, desc.Format);
-+    gSnapshot.savedBytes += saved.size;
++    snapshot.savedBytes += saved.size;
 +    pSurface->AddRef();
 +    account();
 +  }
 +
 +  // Copies the surfaces of a resource that the device draws into.
-+  inline void keepTargets(IDirect3DResource9* pResource) {
++  inline void keepTargets(Snapshot& snapshot, IDirect3DResource9* pResource) {
 +    constexpr DWORD kTargetUsage = D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL;
 +    D3DSURFACE_DESC desc;
 +    switch (pResource->GetType()) {
@@ -1078,7 +1222,7 @@ index 00000000..57555437
 +    {
 +      const auto pSurface = static_cast<IDirect3DSurface9*>(pResource);
 +      if (SUCCEEDED(pSurface->GetDesc(&desc)) && (desc.Usage & kTargetUsage) != 0) {
-+        keepTarget(pSurface);
++        keepTarget(snapshot, pSurface);
 +      }
 +      break;
 +    }
@@ -1088,10 +1232,10 @@ index 00000000..57555437
 +      if (FAILED(pTexture->GetLevelDesc(0, &desc)) || (desc.Usage & kTargetUsage) == 0) {
 +        break;
 +      }
-+      for (DWORD level = 0; level < pTexture->GetLevelCount() && held(); level++) {
++      for (DWORD level = 0; level < pTexture->GetLevelCount() && held(snapshot); level++) {
 +        IDirect3DSurface9* pSurface = nullptr;
 +        if (SUCCEEDED(pTexture->GetSurfaceLevel(level, &pSurface))) {
-+          keepTarget(pSurface);
++          keepTarget(snapshot, pSurface);
 +          pSurface->Release();
 +        }
 +      }
@@ -1104,10 +1248,10 @@ index 00000000..57555437
 +        break;
 +      }
 +      for (DWORD level = 0; level < pTexture->GetLevelCount(); level++) {
-+        for (int face = D3DCUBEMAP_FACE_POSITIVE_X; face <= D3DCUBEMAP_FACE_NEGATIVE_Z && held(); face++) {
++        for (int face = D3DCUBEMAP_FACE_POSITIVE_X; face <= D3DCUBEMAP_FACE_NEGATIVE_Z && held(snapshot); face++) {
 +          IDirect3DSurface9* pSurface = nullptr;
 +          if (SUCCEEDED(pTexture->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(face), level, &pSurface))) {
-+            keepTarget(pSurface);
++            keepTarget(snapshot, pSurface);
 +            pSurface->Release();
 +          }
 +        }
@@ -1152,10 +1296,10 @@ index 00000000..57555437
 +    return pCopy;
 +  }
 +
-+  // Keeps what a surface holds before the first write after the snapshot.
++  // Keeps what a surface holds before the first write after the snapshot, for one slot.
 +  // A texture level counts as alive at the snapshot when its texture was.
-+  inline void keepSurface(IDirect3DSurface9* pSurface) {
-+    if (!held() || pSurface == nullptr || gSnapshot.saved.count(pSurface) != 0) {
++  inline void keepSurface(Snapshot& snapshot, IDirect3DSurface9* pSurface) {
++    if (!held(snapshot) || pSurface == nullptr || snapshot.saved.count(pSurface) != 0) {
 +      return;
 +    }
 +    IUnknown* pOwner = pSurface;
@@ -1164,59 +1308,66 @@ index 00000000..57555437
 +      pOwner = pTexture;
 +      pTexture->Release();
 +    }
-+    if (gSnapshot.objects.count(pOwner) == 0 || gSnapshot.discarded.count(pSurface) != 0 || gDiscardSurfaces.count(pSurface) != 0) {
++    if (snapshot.objects.count(pOwner) == 0 || snapshot.discarded.count(pSurface) != 0 || gDiscardSurfaces.count(pSurface) != 0) {
 +      return;
 +    }
 +    D3DSURFACE_DESC desc;
 +    D3DLOCKED_RECT lockedRect;
 +    if (FAILED(pSurface->GetDesc(&desc))) {
-+      refuse("a surface written after the snapshot could not be described");
++      refuse(snapshot, "a surface written after the snapshot could not be described");
 +      return;
 +    }
 +    if ((desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != 0) {
-+      refuse("a render target or depth surface was not copied at the snapshot");
++      refuse(snapshot, "a render target or depth surface was not copied at the snapshot");
 +      return;
 +    }
 +    if (FAILED(pSurface->LockRect(&lockedRect, nullptr, D3DLOCK_READONLY)) || lockedRect.pBits == nullptr) {
 +      // A level of a default pool texture that is not dynamic cannot be locked. UpdateTexture and UpdateSurface write those.
 +      IDirect3DSurface9* const pCopy = desc.Pool == D3DPOOL_DEFAULT ? readThroughTarget(pSurface, desc) : nullptr;
 +      if (pCopy == nullptr) {
-+        refuse(format_string("a %ux%u surface of format %d written after the snapshot could not be read first",
++        refuse(snapshot, format_string("a %ux%u surface of format %d written after the snapshot could not be read first",
 +                             desc.Width, desc.Height, static_cast<int>(desc.Format)));
 +        return;
 +      }
-+      Saved& saved = gSnapshot.saved[pSurface];
++      Saved& saved = snapshot.saved[pSurface];
 +      saved.kind = Kind::Unlockable;
 +      saved.pCopy = pCopy;
 +      saved.size = approxSize(desc.Width, desc.Height, desc.Format);
-+      gSnapshot.savedBytes += saved.size;
++      snapshot.savedBytes += saved.size;
 +      pSurface->AddRef();
 +      account();
 +      return;
 +    }
-+    store(pSurface, Kind::Surface, lockedRect.pBits, size_t(lockedRect.Pitch) * bridge_util::calcStride(desc.Height, desc.Format));
++    store(snapshot, pSurface, Kind::Surface, lockedRect.pBits, size_t(lockedRect.Pitch) * bridge_util::calcStride(desc.Height, desc.Format));
 +    pSurface->UnlockRect();
 +  }
 +
++  // Keeps what a surface holds before the first write after each held snapshot.
++  inline void keepSurface(IDirect3DSurface9* pSurface) {
++    forEachHeld([&](Snapshot& snapshot) {
++      keepSurface(snapshot, pSurface);
++    });
++  }
++
 +  // Keeps every level of a texture that UpdateTexture is about to write.
-+  inline void keepTexture(IDirect3DBaseTexture9* pTexture) {
-+    if (!held() || pTexture == nullptr || gSnapshot.objects.count(pTexture) == 0) {
++  inline void keepTexture(Snapshot& snapshot, IDirect3DBaseTexture9* pTexture) {
++    if (!held(snapshot) || pTexture == nullptr || snapshot.objects.count(pTexture) == 0) {
 +      return;
 +    }
 +    const D3DRESOURCETYPE type = pTexture->GetType();
 +    if (type != D3DRTYPE_TEXTURE && type != D3DRTYPE_CUBETEXTURE) {
-+      refuse("a volume texture from before the snapshot was written");
++      refuse(snapshot, "a volume texture from before the snapshot was written");
 +      return;
 +    }
 +    const DWORD faces = type == D3DRTYPE_CUBETEXTURE ? 6 : 1;
 +    for (DWORD level = 0; level < pTexture->GetLevelCount(); level++) {
-+      for (DWORD face = 0; face < faces && held(); face++) {
++      for (DWORD face = 0; face < faces && held(snapshot); face++) {
 +        IDirect3DSurface9* pSurface = nullptr;
 +        const HRESULT hresult = type == D3DRTYPE_CUBETEXTURE
 +          ? static_cast<IDirect3DCubeTexture9*>(pTexture)->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(face), level, &pSurface)
 +          : static_cast<IDirect3DTexture9*>(pTexture)->GetSurfaceLevel(level, &pSurface);
 +        if (SUCCEEDED(hresult)) {
-+          keepSurface(pSurface);
++          keepSurface(snapshot, pSurface);
 +          pSurface->Release();
 +        }
 +      }
@@ -1225,13 +1376,12 @@ index 00000000..57555437
 +
 +  // Runs before UpdateTexture.
 +  inline void noteUpdateTexture(IDirect3DBaseTexture9* pSource, IDirect3DBaseTexture9* pDestination) {
-+    if (!held()) {
-+      return;
-+    }
-+    keepTexture(pDestination);
-+    if (held() && pSource != nullptr && gSnapshot.objects.count(pSource) != 0) {
-+      gSnapshot.updateSources.insert(pSource);
-+    }
++    forEachHeld([&](Snapshot& snapshot) {
++      keepTexture(snapshot, pDestination);
++      if (held(snapshot) && pSource != nullptr && snapshot.objects.count(pSource) != 0) {
++        snapshot.updateSources.insert(pSource);
++      }
++    });
 +  }
 +
 +  // Volume contents are not kept, so a write into one from before the snapshot gives the snapshot up.
@@ -1249,17 +1399,25 @@ index 00000000..57555437
 +      }
 +      pVolume->Release();
 +    }
-+    if (gSnapshot.objects.count(pOwner) != 0 || gSnapshot.objects.count(pVolumeOrTexture) != 0) {
-+      refuse("a volume texture from before the snapshot was written");
-+    }
++    forEachHeld([&](Snapshot& snapshot) {
++      if (snapshot.objects.count(pOwner) != 0 || snapshot.objects.count(pVolumeOrTexture) != 0) {
++        refuse(snapshot, "a volume texture from before the snapshot was written");
++      }
++    });
 +  }
 +
 +  // Keeps the SetLOD and SetAutoGenFilterType values of a texture before the first change after the snapshot.
-+  inline void keepSettings(IDirect3DBaseTexture9* pTexture) {
-+    if (!held() || pTexture == nullptr || gSnapshot.objects.count(pTexture) == 0) {
++  inline void keepSettings(Snapshot& snapshot, IDirect3DBaseTexture9* pTexture) {
++    if (!held(snapshot) || pTexture == nullptr || snapshot.objects.count(pTexture) == 0) {
 +      return;
 +    }
-+    gSnapshot.textureSettings.emplace(pTexture, std::make_pair(pTexture->GetLOD(), pTexture->GetAutoGenFilterType()));
++    snapshot.textureSettings.emplace(pTexture, std::make_pair(pTexture->GetLOD(), pTexture->GetAutoGenFilterType()));
++  }
++
++  inline void keepSettings(IDirect3DBaseTexture9* pTexture) {
++    forEachHeld([&](Snapshot& snapshot) {
++      keepSettings(snapshot, pTexture);
++    });
 +  }
 +
 +  // Runs before a query is issued.
@@ -1267,15 +1425,17 @@ index 00000000..57555437
 +    if (!held() || pQuery == nullptr) {
 +      return;
 +    }
-+    gSnapshot.queryAnswers.erase(pQuery);
-+    if (gSnapshot.objects.count(pQuery) == 0) {
-+      return;
-+    }
-+    if (gSnapshot.queriesPending.count(pQuery) != 0) {
-+      refuse("a query whose result was not ready at the snapshot was issued again");
-+      return;
-+    }
-+    gSnapshot.queriesIssued.insert(pQuery);
++    gQueryAnswers.erase(pQuery);
++    forEachHeld([&](Snapshot& snapshot) {
++      if (snapshot.objects.count(pQuery) == 0) {
++        return;
++      }
++      if (snapshot.queriesPending.count(pQuery) != 0) {
++        refuse(snapshot, "a query whose result was not ready at the snapshot was issued again");
++        return;
++      }
++      snapshot.queriesIssued.insert(pQuery);
++    });
 +  }
 +
 +  // After a rewind a query that was issued again in the meantime answers with its result at the snapshot,
@@ -1284,8 +1444,8 @@ index 00000000..57555437
 +    if (!held()) {
 +      return hresult;
 +    }
-+    const auto answer = gSnapshot.queryAnswers.find(pQuery);
-+    if (answer == gSnapshot.queryAnswers.end()) {
++    const auto answer = gQueryAnswers.find(pQuery);
++    if (answer == gQueryAnswers.end()) {
 +      return hresult;
 +    }
 +    if (pData != nullptr) {
@@ -1372,14 +1532,39 @@ index 00000000..57555437
 +    return false;
 +  }
 +
++  inline size_t sizeOf(IUnknown*) {
++    return 0;
++  }
++
++  inline size_t sizeOf(IDirect3DResource9* pResource) {
++    return approxSize(pResource);
++  }
++
++  // Returns true when a held slot other than the given one was taken while the object was alive.
++  inline bool aliveElsewhere(const Snapshot& snapshot, IUnknown* pObj) {
++    for (const Snapshot& other : gSlots) {
++      if (&other != &snapshot && held(other) && other.objects.count(pObj) != 0) {
++        return true;
++      }
++    }
++    return false;
++  }
++
 +  // Lets go of the objects made after the snapshot, as safeDestroy does: released to zero, owners after their children
 +  // were skipped, devices last. A single Release left every texture whose level was linked alive.
-+  inline void dropNew() {
++  // An object that another held slot was taken with becomes a tombstone of that slot instead.
++  inline void dropNew(Snapshot& snapshot) {
 +    std::vector<IUnknown*> owners;
 +    std::unordered_set<IUnknown*> seen;
-+    forEachMap([&](auto& live, auto&) {
++    forEachMap(snapshot, [&](auto& live, auto&) {
 +      for (const auto& [handle, pObj] : live) {
-+        if (pObj == nullptr || gSnapshot.objects.count(pObj) != 0 || !seen.insert(pObj).second) {
++        if (pObj == nullptr || snapshot.objects.count(pObj) != 0 || !seen.insert(pObj).second) {
++          continue;
++        }
++        if (aliveElsewhere(snapshot, pObj)) {
++          if (!isChild(pObj)) {
++            bury(pObj, sizeOf(pObj), &snapshot);
++          }
 +          continue;
 +        }
 +        forget(pObj);
@@ -1394,16 +1579,16 @@ index 00000000..57555437
 +    }
 +  }
 +
-+  inline void capture() {
-+    forEachMap([](auto& live, auto& kept) {
++  inline void capture(Snapshot& snapshot) {
++    forEachMap(snapshot, [&](auto& live, auto& kept) {
 +      kept = live;
 +      for (const auto& [handle, pObj] : live) {
 +        if (pObj != nullptr) {
-+          gSnapshot.objects.insert(pObj);
++          snapshot.objects.insert(pObj);
 +        }
 +      }
 +    });
-+    gSnapshot.state = State::Held;
++    snapshot.state = State::Held;
 +
 +    for (const auto& [handle, pDevice] : gpD3DDevices) {
 +      if (pDevice == nullptr) {
@@ -1420,13 +1605,13 @@ index 00000000..57555437
 +        pDevice->GetRenderTarget(i, &state.pTargets[i]);
 +      }
 +      pDevice->GetDepthStencilSurface(&state.pDepthStencil);
-+      gSnapshot.deviceStates[handle] = state;
++      snapshot.deviceStates[handle] = state;
 +      if (FAILED(hresult)) {
-+        refuse(format_string("the device state could not be captured (0x%08lx)", static_cast<unsigned long>(hresult)));
++        refuse(snapshot, format_string("the device state could not be captured (0x%08lx)", static_cast<unsigned long>(hresult)));
 +        return;
 +      }
 +      // The back buffers and the bound surfaces can be missing from the tables, like a depth surface the game never asked for.
-+      for (UINT i = 0; i < pDevice->GetNumberOfSwapChains() && held(); i++) {
++      for (UINT i = 0; i < pDevice->GetNumberOfSwapChains() && held(snapshot); i++) {
 +        IDirect3DSwapChain9* pSwapChain = nullptr;
 +        D3DPRESENT_PARAMETERS parameters = {};
 +        if (FAILED(pDevice->GetSwapChain(i, &pSwapChain))) {
@@ -1439,28 +1624,28 @@ index 00000000..57555437
 +            continue;
 +          }
 +          if (parameters.SwapEffect == D3DSWAPEFFECT_DISCARD) {
-+            gSnapshot.discarded.insert(pBackBuffer);
++            snapshot.discarded.insert(pBackBuffer);
 +          } else {
-+            keepTarget(pBackBuffer);
++            keepTarget(snapshot, pBackBuffer);
 +          }
 +          pBackBuffer->Release();
 +        }
 +        pSwapChain->Release();
 +      }
-+      for (DWORD i = 0; i < state.targetCount && held(); i++) {
-+        keepTarget(state.pTargets[i]);
++      for (DWORD i = 0; i < state.targetCount && held(snapshot); i++) {
++        keepTarget(snapshot, state.pTargets[i]);
 +      }
-+      keepTarget(state.pDepthStencil);
-+      if (!held()) {
++      keepTarget(snapshot, state.pDepthStencil);
++      if (!held(snapshot)) {
 +        return;
 +      }
 +    }
 +
 +    for (const auto& [handle, pResource] : gpD3DResources) {
 +      if (pResource != nullptr) {
-+        keepTargets(pResource);
++        keepTargets(snapshot, pResource);
 +      }
-+      if (!held()) {
++      if (!held(snapshot)) {
 +        return;
 +      }
 +    }
@@ -1477,15 +1662,17 @@ index 00000000..57555437
 +        hresult = pQuery->GetData(data.empty() ? nullptr : data.data(), static_cast<DWORD>(data.size()), D3DGETDATA_FLUSH);
 +      } while (hresult == S_FALSE && GetTickCount64() - start < kQueryWaitMs);
 +      if (hresult == S_OK) {
-+        gSnapshot.queryResults.emplace(pQuery, std::move(data));
++        snapshot.queryResults.emplace(pQuery, std::move(data));
 +      } else if (hresult == S_FALSE) {
-+        gSnapshot.queriesPending.insert(pQuery);
++        snapshot.queriesPending.insert(pQuery);
 +      }
 +    }
 +  }
 +
-+  inline void take() {
-+    release();
++  // Takes a snapshot into the slot. The other slots stay as they are.
++  inline void take(Snapshot& snapshot) {
++    release(snapshot);
++    gQueryAnswers.clear();
 +    // A depth surface is only copied outside a scene, so an open scene is closed for the copies and opened again.
 +    std::vector<uint32_t> scenes;
 +    for (const auto& [handle, pDevice] : gpD3DDevices) {
@@ -1493,49 +1680,83 @@ index 00000000..57555437
 +        scenes.push_back(handle);
 +      }
 +    }
-+    capture();
++    capture(snapshot);
 +    for (const uint32_t handle : scenes) {
 +      gpD3DDevices[handle]->BeginScene();
-+      if (held()) {
-+        gSnapshot.deviceStates[handle].inScene = true;
++      if (held(snapshot)) {
++        snapshot.deviceStates[handle].inScene = true;
 +      }
 +    }
-+    if (held() && !gSnapshot.discardedDepth.empty()) {
-+      gSnapshot.undefinedDepth = gSnapshot.discardedDepth;
-+      gSnapshot.depthBindingChanged = true;
++    if (held(snapshot) && !snapshot.discardedDepth.empty()) {
++      snapshot.undefinedDepth = snapshot.discardedDepth;
++      gDepthBindingChanged = true;
 +      Logger::info(format_string("[Rewind] %zu depth surfaces made with Discard are not copied: D3D9 leaves their contents undefined after a Present. "
-+                                 "A draw that reads one before a Clear gives the snapshot up.", gSnapshot.discardedDepth.size()));
++                                 "A draw that reads one before a Clear gives the snapshot up.", snapshot.discardedDepth.size()));
 +    }
 +  }
 +
-+  // Returns the D3D9 objects to the snapshot. Returns false when a step failed, which leaves the state undefined.
-+  inline bool apply() {
++  // Keeps, for another slot, what an object holds before a rewind writes it. A slot that has no copy of it has seen no
++  // write since it was taken or last returned to, so the object holds that slot's contents.
++  inline void keepWritten(Snapshot& snapshot, IUnknown* pObj, const Kind kind) {
++    switch (kind) {
++    case Kind::VertexBuffer:
++      keepBuffer<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC>(snapshot, static_cast<IDirect3DVertexBuffer9*>(pObj), kind);
++      break;
++    case Kind::IndexBuffer:
++      keepBuffer<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC>(snapshot, static_cast<IDirect3DIndexBuffer9*>(pObj), kind);
++      break;
++    default:
++      keepSurface(snapshot, static_cast<IDirect3DSurface9*>(pObj));
++      break;
++    }
++  }
++
++  // Returns the D3D9 objects to the slot's snapshot and leaves the other slots valid.
++  // Returns false when a step failed, which leaves the state undefined.
++  inline bool apply(Snapshot& snapshot) {
++    gApplying = true;
 +    bool succeeded = true;
 +    // A depth surface is only written back outside a scene.
-+    for (const auto& [handle, state] : gSnapshot.deviceStates) {
++    for (const auto& [handle, state] : snapshot.deviceStates) {
 +      gpD3DDevices[handle]->EndScene();
 +    }
-+    for (auto contents = gSnapshot.saved.begin(); contents != gSnapshot.saved.end();) {
++    for (auto contents = snapshot.saved.begin(); contents != snapshot.saved.end();) {
++      forEachHeld([&](Snapshot& other) {
++        if (&other != &snapshot) {
++          keepWritten(other, contents->first, contents->second.kind);
++        }
++      });
 +      succeeded &= putBack(contents->first, contents->second);
 +      // A copy taken at a write has done its work: the object holds the snapshot's contents again, and the next write keeps them anew.
 +      if (contents->second.kind == Kind::Target) {
 +        ++contents;
 +      } else {
-+        gSnapshot.savedBytes -= contents->second.size;
++        snapshot.savedBytes -= contents->second.size;
 +        if (contents->second.pCopy != nullptr) {
 +          contents->second.pCopy->Release();
 +        }
 +        contents->first->Release();
-+        contents = gSnapshot.saved.erase(contents);
++        contents = snapshot.saved.erase(contents);
 +      }
 +    }
-+    dropNew();
-+    forEachMap([](auto& live, auto& kept) {
++    dropNew(snapshot);
++    forEachMap(snapshot, [](auto& live, auto& kept) {
 +      live = kept;
 +    });
-+    gSnapshot.tombstones.clear();
-+    gSnapshot.tombstoneBytes = 0;
-+    for (const auto& [handle, state] : gSnapshot.deviceStates) {
++    // The destroyed objects of this slot are alive again, so no other slot holds them as tombstones either.
++    for (const auto& [pObj, size] : snapshot.tombstones) {
++      for (Snapshot& other : gSlots) {
++        const auto tombstone = other.tombstones.find(pObj);
++        if (&other != &snapshot && tombstone != other.tombstones.end()) {
++          other.tombstoneBytes -= tombstone->second;
++          other.tombstones.erase(tombstone);
++        }
++      }
++      gTombstoneBytes -= size;
++    }
++    snapshot.tombstones.clear();
++    snapshot.tombstoneBytes = 0;
++    for (const auto& [handle, state] : snapshot.deviceStates) {
 +      const auto pDevice = gpD3DDevices[handle];
 +      for (DWORD i = 0; i < state.targetCount; i++) {
 +        if (i != 0 || state.pTargets[i] != nullptr) {
@@ -1551,23 +1772,32 @@ index 00000000..57555437
 +        succeeded &= SUCCEEDED(pDevice->BeginScene());
 +      }
 +    }
-+    // The depth surfaces made with Discard are undefined again, as at the snapshot.
-+    gSnapshot.undefinedDepth = gSnapshot.discardedDepth;
-+    gSnapshot.depthBindingChanged = !gSnapshot.undefinedDepth.empty();
-+    gSnapshot.depthBoundUndefined = false;
-+    for (const auto& [pTexture, settings] : gSnapshot.textureSettings) {
++    // The depth surfaces made with Discard are undefined again, as at the snapshot. The runs of the other slots end here.
++    for (Snapshot& other : gSlots) {
++      other.undefinedDepth.clear();
++    }
++    snapshot.undefinedDepth = snapshot.discardedDepth;
++    gDepthBindingChanged = !snapshot.undefinedDepth.empty();
++    gDepthBoundUndefined = false;
++    for (const auto& [pTexture, settings] : snapshot.textureSettings) {
++      forEachHeld([&](Snapshot& other) {
++        if (&other != &snapshot) {
++          keepSettings(other, pTexture);
++        }
++      });
 +      pTexture->SetLOD(settings.first);
 +      pTexture->SetAutoGenFilterType(settings.second);
 +    }
-+    gSnapshot.textureSettings.clear();
-+    for (IDirect3DQuery9* pQuery : gSnapshot.queriesIssued) {
-+      const auto result = gSnapshot.queryResults.find(pQuery);
-+      if (result != gSnapshot.queryResults.end()) {
-+        gSnapshot.queryAnswers[pQuery] = result->second;
++    snapshot.textureSettings.clear();
++    // A query issued since the snapshot answers with its result at the snapshot, also after a later rewind to it.
++    gQueryAnswers.clear();
++    for (IDirect3DQuery9* pQuery : snapshot.queriesIssued) {
++      const auto result = snapshot.queryResults.find(pQuery);
++      if (result != snapshot.queryResults.end()) {
++        gQueryAnswers[pQuery] = result->second;
 +      }
 +    }
-+    gSnapshot.queriesIssued.clear();
-+    for (IDirect3DBaseTexture9* pSource : gSnapshot.updateSources) {
++    for (IDirect3DBaseTexture9* pSource : snapshot.updateSources) {
 +      switch (pSource->GetType()) {
 +      case D3DRTYPE_TEXTURE:
 +        static_cast<IDirect3DTexture9*>(pSource)->AddDirtyRect(nullptr);
@@ -1584,26 +1814,38 @@ index 00000000..57555437
 +        break;
 +      }
 +    }
-+    gSnapshot.updateSources.clear();
-+    gSnapshot.notRestored = 0;
++    snapshot.updateSources.clear();
++    snapshot.notRestored = 0;
++    gApplying = false;
 +    return succeeded;
 +  }
 +
-+  // Runs one Op and fills the Stat numbers, which describe the time before a rewind is applied.
++  // Runs one Op on the slot its op word names and fills the Stat numbers of that slot, which describe the time before a
++  // rewind is applied.
 +  // A non-null pBusy is the reason why the server cannot snapshot or rewind right now.
 +  // Returns S_OK when the Op is done.
 +  // Returns E_FAIL when it is refused: nothing was changed.
 +  // Returns E_ABORT when a rewind failed part-way: the D3D9 state is undefined and the host has to end the game.
-+  inline HRESULT run(const uint32_t op, uint32_t* pStats, const char* pBusy) {
++  inline HRESULT run(const uint32_t word, uint32_t* pStats, const char* pBusy) {
 +    using namespace bridge_util::rewind;
-+    if (gSnapshot.state == State::Failed) {
++    const uint32_t op = opOf(word);
++    const uint32_t slot = slotOf(word);
++    // Logs name the slot only when it is not slot 0.
++    const std::string name = slot == 0 ? format_string("Op %u", op) : format_string("Op %u (slot %u)", op, slot);
++    if (slot >= kSlotCount) {
 +      pStats[kStatRefused] = 1;
-+      Logger::err(format_string("[Rewind] Op %u is refused: %s", op, gSnapshot.reason.c_str()));
++      Logger::warn(format_string("[Rewind] %s is refused: there are %u slots.", name.c_str(), kSlotCount));
++      return E_FAIL;
++    }
++    Snapshot& snapshot = gSlots[slot];
++    if (snapshot.state == State::Failed) {
++      pStats[kStatRefused] = 1;
++      Logger::err(format_string("[Rewind] %s is refused: %s", name.c_str(), snapshot.reason.c_str()));
 +      return E_ABORT;
 +    }
 +    if (op == kDrop) {
-+      release();
-+      Logger::info("[Rewind] Op 4: the snapshot is let go.");
++      release(snapshot);
++      Logger::info(format_string("[Rewind] %s: the snapshot is let go.", name.c_str()));
 +      return S_OK;
 +    }
 +    if (op != kSnapshot && op != kRewind && op != kPlan) {
@@ -1612,56 +1854,60 @@ index 00000000..57555437
 +    }
 +    if (pBusy != nullptr) {
 +      pStats[kStatRefused] = 1;
-+      Logger::warn(format_string("[Rewind] Op %u is refused for now, nothing was changed: %s", op, pBusy));
++      Logger::warn(format_string("[Rewind] %s is refused for now, nothing was changed: %s", name.c_str(), pBusy));
 +      return E_FAIL;
 +    }
 +    if (op == kSnapshot) {
-+      take();
-+    } else if (held()) {
++      take(snapshot);
++    } else if (held(snapshot)) {
 +      for (const auto& [handle, pDevice] : gpD3DDevices) {
 +        if (pDevice != nullptr && pDevice->TestCooperativeLevel() != D3D_OK) {
 +          pStats[kStatRefused] = 1;
-+          Logger::warn(format_string("[Rewind] Op %u is refused for now, nothing was changed: the device is lost", op));
++          Logger::warn(format_string("[Rewind] %s is refused for now, nothing was changed: the device is lost", name.c_str()));
 +          return E_FAIL;
 +        }
 +      }
 +    }
-+    if (!held()) {
++    if (!held(snapshot)) {
 +      pStats[kStatRefused] = 1;
-+      Logger::warn(format_string("[Rewind] Op %u is refused, nothing was changed: %s", op,
-+                                 gSnapshot.state == State::Refused ? gSnapshot.reason.c_str() : "no snapshot is held"));
++      Logger::warn(format_string("[Rewind] %s is refused, nothing was changed: %s", name.c_str(),
++                                 snapshot.state == State::Refused ? snapshot.reason.c_str() : "no snapshot is held"));
 +      return E_FAIL;
 +    }
 +    uint32_t dropped = 0;
 +    uint32_t buffers = 0;
-+    forEachMap([&](auto& live, auto&) {
++    forEachMap(snapshot, [&](auto& live, auto&) {
 +      for (const auto& [handle, pObj] : live) {
-+        dropped += pObj != nullptr && gSnapshot.objects.count(pObj) == 0;
++        dropped += pObj != nullptr && snapshot.objects.count(pObj) == 0;
 +      }
 +    });
-+    for (const auto& [pObj, saved] : gSnapshot.saved) {
++    for (const auto& [pObj, saved] : snapshot.saved) {
 +      buffers += saved.kind == Kind::VertexBuffer || saved.kind == Kind::IndexBuffer;
 +    }
-+    pStats[kStatKept] = static_cast<uint32_t>(gSnapshot.objects.size());
-+    pStats[kStatRevived] = static_cast<uint32_t>(gSnapshot.tombstones.size());
++    pStats[kStatKept] = static_cast<uint32_t>(snapshot.objects.size());
++    pStats[kStatRevived] = static_cast<uint32_t>(snapshot.tombstones.size());
 +    pStats[kStatDropped] = dropped;
 +    pStats[kStatBuffers] = buffers;
-+    pStats[kStatSurfaces] = static_cast<uint32_t>(gSnapshot.saved.size()) - buffers;
-+    pStats[kStatSavedKB] = static_cast<uint32_t>((gSnapshot.savedBytes + gSnapshot.tombstoneBytes) >> 10);
-+    pStats[kStatNotRestored] = gSnapshot.notRestored;
-+    Logger::info(format_string("[Rewind] Op %u: kept %u, revive %u, drop %u, buffers %u, surfaces %u, kept alive %u KB, cursor commands %u",
-+                               op, pStats[kStatKept], pStats[kStatRevived], pStats[kStatDropped], pStats[kStatBuffers],
++    pStats[kStatSurfaces] = static_cast<uint32_t>(snapshot.saved.size()) - buffers;
++    pStats[kStatSavedKB] = static_cast<uint32_t>((snapshot.savedBytes + snapshot.tombstoneBytes) >> 10);
++    pStats[kStatNotRestored] = snapshot.notRestored;
++    Logger::info(format_string("[Rewind] %s: kept %u, revive %u, drop %u, buffers %u, surfaces %u, kept alive %u KB, cursor commands %u",
++                               name.c_str(), pStats[kStatKept], pStats[kStatRevived], pStats[kStatDropped], pStats[kStatBuffers],
 +                               pStats[kStatSurfaces], pStats[kStatSavedKB], pStats[kStatNotRestored]));
-+    if (op == kRewind && !apply()) {
-+      fail("a rewind failed part-way, the D3D9 state is undefined and the game has to be ended");
-+      pStats[kStatRefused] = 1;
-+      return E_ABORT;
++    if (op == kRewind) {
++      if (!apply(snapshot)) {
++        fail("a rewind failed part-way, the D3D9 state is undefined and the game has to be ended");
++        pStats[kStatRefused] = 1;
++        return E_ABORT;
++      }
++      // Copies kept for other slots during the rewind count from here.
++      account();
 +    }
 +    return S_OK;
 +  }
 +}
 diff --git a/bridge/src/util/config/global_options.h b/bridge/src/util/config/global_options.h
-index 6bb72ed4..2d167fc8 100644
+index 33d80432..25eb0759 100644
 --- a/bridge/src/util/config/global_options.h
 +++ b/bridge/src/util/config/global_options.h
 @@ -196,6 +196,18 @@ public:
@@ -1683,7 +1929,7 @@ index 6bb72ed4..2d167fc8 100644
    static uint32_t getDebugDelayFirstReadbackMs() {
      return get().debugDelayFirstReadbackMs;
    }
-@@ -421,6 +433,16 @@ private:
+@@ -425,6 +437,16 @@ private:
      // A command queue wait spins this long before it blocks on its wake event.
      ipcSpinMicroseconds = bridge_util::Config::getOption<uint32_t>("ipcSpinMicroseconds", 100);
  
@@ -1700,7 +1946,7 @@ index 6bb72ed4..2d167fc8 100644
      // Test hook (test_idle_copy_device): the server holds its answer to the first surface readback for this many
      // milliseconds, as a stalled server does. 0 = off. Leave it off for play.
      debugDelayFirstReadbackMs = bridge_util::Config::getOption<uint32_t>("debugDelayFirstReadbackMs", 0);
-@@ -499,6 +521,9 @@ private:
+@@ -507,6 +529,9 @@ private:
    bool commandBatchingEnabled;
    uint32_t perfLogIntervalFrames;
    uint32_t ipcSpinMicroseconds;
@@ -1751,10 +1997,10 @@ index 0cd4d6e7..111dff30 100644
      case IDirect3DDevice9Ex_LinkBackBuffer: return "IDirect3DDevice9Ex_LinkBackBuffer";
 diff --git a/bridge/src/util/util_rewind.h b/bridge/src/util/util_rewind.h
 new file mode 100644
-index 00000000..eaea0dff
+index 00000000..a4098ce8
 --- /dev/null
 +++ b/bridge/src/util/util_rewind.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,132 @@
 +#pragma once
 +
 +// Rewind mode, for test harnesses only. Off unless bridge.conf sets rewindMode = True on both sides.
@@ -1789,6 +2035,20 @@ index 00000000..eaea0dff
 +    kDrop = 4,     // the server lets the remembered state go
 +  };
 +
++  // An op word holds the Op in its low byte and a snapshot slot above it: op | slot << kSlotShift.
++  // Each slot holds its own snapshot, and an Op acts on its slot only. Slot 0 is the one an op word without a slot names.
++  constexpr uint32_t kOpMask = 0xff;
++  constexpr uint32_t kSlotShift = 8;
++  constexpr uint32_t kSlotCount = 8;
++
++  inline uint32_t opOf(const uint32_t word) {
++    return word & kOpMask;
++  }
++
++  inline uint32_t slotOf(const uint32_t word) {
++    return word >> kSlotShift;
++  }
++
 +  // The answer to an Op is an HRESULT:
 +  //   S_OK       done
 +  //   E_FAIL     refused, nothing was changed (the reason is in the log of the side that refused)
@@ -1821,7 +2081,7 @@ index 00000000..eaea0dff
 +    volatile uint32_t tick;        // presents so far
 +    volatile uint32_t parkAtTick;  // host -> client: park when tick reaches this (0 = off)
 +    volatile int64_t skewQpc;      // unused here
-+    volatile uint32_t op;          // host -> client: the Op this park is for (0 = park only); the client clears it
++    volatile uint32_t op;          // host -> client: the op word (Op and slot) this park is for (0 = park only); the client clears it
 +    volatile int32_t bridge;       // client -> host: 1 = a bridge client answers here
 +    volatile int32_t bridgeResult; // client -> host: the answer to op
 +    volatile uint32_t bridgeStats[kStatCount];
@@ -1874,7 +2134,7 @@ index 00000000..eaea0dff
 +
 +}
 diff --git a/bridge/test/rtx/unit/meson.build b/bridge/test/rtx/unit/meson.build
-index 25ceb3b0..26a8f160 100644
+index 80147157..fa258ebf 100644
 --- a/bridge/test/rtx/unit/meson.build
 +++ b/bridge/test/rtx/unit/meson.build
 @@ -45,6 +45,23 @@ foreach name : logic_tests
@@ -2163,10 +2423,10 @@ index 00000000..01750bfd
 +}
 diff --git a/bridge/test/rtx/unit/test_rewind_server.cpp b/bridge/test/rtx/unit/test_rewind_server.cpp
 new file mode 100644
-index 00000000..c4dffea4
+index 00000000..9ab523ec
 --- /dev/null
 +++ b/bridge/test/rtx/unit/test_rewind_server.cpp
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,814 @@
 +// Runs the server side of rewind mode (src/server/rewind_mode.h) on a D3D9 device, without a client or a game.
 +// The tables below stand in for the server's, and destroy() for its destroy commands.
 +// The device comes from the system's d3d9.dll, or from the library named by REWIND_TEST_D3D9 (a DXVK build, as the
@@ -2345,7 +2605,7 @@ index 00000000..c4dffea4
 +    rewind_mode::forEachMap([](auto& live, auto&) {
 +      live.clear();
 +    });
-+    rewind_mode::gSnapshot = rewind_mode::Snapshot();
++    rewind_mode::clear();
 +  }
 +
 +  // Tables, tombstones, kept contents, render targets, device state, queries, the memory limit and the failure paths.
@@ -2847,6 +3107,88 @@ index 00000000..c4dffea4
 +    expect(pDevice->Release() == 0, "new owners: the device has no references left: nothing leaked");
 +  }
 +
++  uint32_t inSlot(const uint32_t op, const uint32_t slot) {
++    return op | slot << kSlotShift;
++  }
++
++  // Several slots: a rewind returns to its own slot and leaves every other slot valid.
++  void testSlots(IDirect3D9* pD3D, const HWND hWnd) {
++    IDirect3DDevice9* const pDevice = createDevice(pD3D, hWnd, D3DSWAPEFFECT_COPY, false);
++    if (pDevice == nullptr) {
++      gFailures++;
++      return;
++    }
++    gpD3DDevices[kDevice] = pDevice;
++    IDirect3DVertexBuffer9* pBuffer = nullptr;
++    IDirect3DVertexBuffer9* pLate = nullptr;
++    IDirect3DVertexBuffer9* pDoomed = nullptr;
++    pDevice->CreateVertexBuffer(256, 0, 0, D3DPOOL_MANAGED, &pBuffer, nullptr);
++    pDevice->CreateVertexBuffer(256, 0, 0, D3DPOOL_MANAGED, &pDoomed, nullptr);
++    if (pBuffer == nullptr || pDoomed == nullptr) {
++      expect(false, "slots: the test objects were made");
++      return;
++    }
++    gpD3DResources[80] = pBuffer;
++    gpD3DResources[82] = pDoomed;
++    fill(pBuffer, 1);
++    fill(pDoomed, 0x51);
++
++    uint32_t stats[kStatCount] = {};
++    expect(run(inSlot(kSnapshot, 0)) == S_OK, "slots: snapshot in slot 0");
++    fill(pBuffer, 2);
++    // Made between the snapshots: alive at slot 1 only.
++    pDevice->CreateVertexBuffer(256, 0, 0, D3DPOOL_MANAGED, &pLate, nullptr);
++    if (pLate == nullptr) {
++      expect(false, "slots: the late buffer was made");
++      return;
++    }
++    gpD3DResources[81] = pLate;
++    fill(pLate, 0x61);
++    expect(run(inSlot(kSnapshot, 1)) == S_OK, "slots: snapshot in slot 1");
++    expect(rewind_mode::held(rewind_mode::gSlots[0]) && rewind_mode::held(rewind_mode::gSlots[1]), "slots: a snapshot in slot 1 keeps slot 0");
++    fill(pBuffer, 3);
++    fill(pLate, 0x62);
++    // Destroyed after both snapshots: a tombstone of both.
++    destroy(82);
++    expect(rewind_mode::gSlots[0].tombstones.size() == 1 && rewind_mode::gSlots[1].tombstones.size() == 1, "slots: a destroy after both snapshots is deferred for both");
++    expect(run(inSlot(kPlan, 0), stats) == S_OK && stats[kStatDropped] == 1 && stats[kStatRevived] == 1, "slots: plan 0 drops the late buffer and revives the destroyed one");
++    expect(run(inSlot(kPlan, 1), stats) == S_OK && stats[kStatDropped] == 0 && stats[kStatRevived] == 1, "slots: plan 1 drops nothing and revives the destroyed one");
++
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1), "slots: rewind 0 holds 1");
++    expect(gpD3DResources.count(81) == 0 && gpD3DResources[82] == pDoomed && holds(pDoomed, 0x51), "slots: rewind 0 lets the late buffer go and revives the destroyed one");
++    expect(rewind_mode::held(rewind_mode::gSlots[1]) && rewind_mode::gSlots[1].tombstones.count(pLate) == 1 &&
++           rewind_mode::gSlots[1].tombstones.count(pDoomed) == 0, "slots: slot 1 keeps the late buffer as its tombstone");
++    expect(run(inSlot(kRewind, 1)) == S_OK && holds(pBuffer, 2), "slots: rewind 1 holds 2");
++    expect(gpD3DResources[81] == pLate && holds(pLate, 0x61) && gpD3DResources[82] == pDoomed && holds(pDoomed, 0x51),
++           "slots: rewind 1 revives the late buffer with its contents at slot 1");
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1), "slots: rewind 0 again holds 1");
++    fill(pBuffer, 4);
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1), "slots: a write after a rewind, rewind 0 holds 1");
++    expect(run(inSlot(kRewind, 1)) == S_OK && holds(pBuffer, 2) && holds(pLate, 0x61), "slots: and rewind 1 still holds 2");
++    destroy(82);
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1) && gpD3DResources[82] == pDoomed && holds(pDoomed, 0x51), "slots: a destroy after rewind 1 is revived by rewind 0");
++    expect(run(inSlot(kRewind, 1)) == S_OK && gpD3DResources[82] == pDoomed && gpD3DResources[81] == pLate, "slots: and by rewind 1");
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1), "slots: back at slot 0");
++
++    expect(run(inSlot(kDrop, 1)) == S_OK && rewind_mode::gSlots[1].state == rewind_mode::State::None, "slots: drop 1");
++    expect(run(inSlot(kRewind, 1), stats) == E_FAIL && stats[kStatRefused] == 1, "slots: a rewind to the dropped slot is refused");
++    expect(rewind_mode::gSlots[0].tombstones.empty() && rewind_mode::gTombstoneBytes == 0, "slots: the late buffer is freed with slot 1");
++    fill(pBuffer, 5);
++    expect(run(inSlot(kRewind, 0)) == S_OK && holds(pBuffer, 1), "slots: slot 0 stays valid after drop 1");
++    expect(run(inSlot(kPlan, kSlotCount), stats) == E_FAIL && stats[kStatRefused] == 1, "slots: an op word past the last slot is refused");
++
++    expect(run(inSlot(kSnapshot, 1)) == S_OK, "slots: snapshot in slot 1 again");
++    rewind_mode::note({ Commands::IDirect3DDevice9Ex_Reset, 0, 0, kDevice });
++    expect(rewind_mode::gSlots[0].state == rewind_mode::State::Refused && rewind_mode::gSlots[1].state == rewind_mode::State::Refused,
++           "slots: a reset gives every slot up");
++    expect(run(inSlot(kDrop, 0)) == S_OK && run(inSlot(kDrop, 1)) == S_OK && !rewind_mode::held(), "slots: drop both");
++
++    clearTables();
++    while (static_cast<LONG>(pBuffer->Release()) > 0);
++    while (static_cast<LONG>(pDoomed->Release()) > 0);
++    expect(pDevice->Release() == 0, "slots: the device has no references left: nothing leaked");
++  }
++
 +  // The server gives a held snapshot up when the client is not back after a rewind (finishRewind): every later Op
 +  // is answered with E_ABORT.
 +  void testFailedResume(IDirect3D9* pD3D, const HWND hWnd) {
@@ -2891,6 +3233,7 @@ index 00000000..c4dffea4
 +  testDiscardedDepth(pD3D, hWnd);
 +  testDefaultPoolTexture(pD3D, hWnd);
 +  testNewOwners(pD3D, hWnd);
++  testSlots(pD3D, hWnd);
 +  testFailedResume(pD3D, hWnd);
 +
 +  pD3D->Release();
