@@ -527,6 +527,58 @@ try
     Engine.Remove(g, Components.Modernization, docs);
     Check(!File.Exists(B("ts3native.ini")) && !File.Exists(B("ts3native.ini.shipped")), "ts3native.ini removed with Modernization");
 
+
+    // 15b. a module a newer release renames or drops is cleaned up from setup.json's record: untouched is deleted, one the player
+    // changed is kept, the player's ini, other mods and Mods stay; Remove takes the modules too
+    {
+        var tr = new List<string>();
+        var oldTrail = Mods.Trail;
+        Mods.Trail = tr.Add;
+        File.WriteAllText(B("OtherMod.asi"), "other");
+        File.WriteAllText(B("ts3native.ini"), "player switches");
+        var v1 = new FakeSource(payload) { ModVersion = "0.4.0", Modules = new[] { "ts3native-render.asi", "ts3native-sim.asi", "ts3native-extra.asi" } };
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, v1, null, docs);
+        Check(Read(B("ts3native-render.asi")) == "module ts3native-render.asi" && Manifest.Load(bin).Files.Where(f => f.Component == Components.Modernization && !f.Path.EndsWith(".ini") && !f.Path.EndsWith(".shipped")).All(f => f.Sha256 is not null),
+              "modules: every file of the zip recorded with its SHA-256");
+        File.WriteAllText(B("ts3native-extra.asi"), "player edited");
+        // the next release renames render to gfx, drops sim and extra
+        var v2 = new FakeSource(payload) { ModVersion = "0.4.1", Modules = new[] { "ts3native-gfx.asi" } };
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, v2, null, docs);
+        Check(!File.Exists(B("ts3native-render.asi")) && Read(B("ts3native-gfx.asi")) == "module ts3native-gfx.asi", "modules: a renamed module's old file is deleted, the new one placed");
+        Check(!File.Exists(B("ts3native-sim.asi")), "modules: a dropped module's file is deleted");
+        Check(Read(B("ts3native-extra.asi")) == "player edited" && !Manifest.Load(bin).Files.Any(f => f.Path.EndsWith("ts3native-extra.asi")),
+              "modules: a dropped module the player changed is kept and no longer recorded");
+        Check(Read(B("ts3native.ini")) == "player switches" && Read(B("OtherMod.asi")) == "other" && File.Exists(B("ts3native.ini.shipped")) && File.Exists(Path.Combine(Scan.Packages(docs), "ts3fixes.package")),
+              "modules: the player's ini, other mods and the package are untouched");
+        Check(tr.Any(x => x.Contains("removed old module ts3native-render.asi")) && tr.Any(x => x.Contains("kept ts3native-extra.asi")), "modules: what was removed and kept is logged");
+        // a setup.json from before hashes were kept: the file is moved to the backup folder, not deleted
+        var mf = Manifest.Load(bin);
+        mf.Files.Single(f => f.Path.EndsWith("ts3native-gfx.asi")).Sha256 = null;
+        mf.Save();
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, new FakeSource(payload) { ModVersion = "0.4.2" }, null, docs);
+        Check(!File.Exists(B("ts3native-gfx.asi")) && File.Exists(Path.Combine(Manifest.DirOf(bin), "ts3native-gfx.asi.bak")), "modules: no recorded hash, the old file is moved to the backup folder");
+        // an install with no record: only exact legacy names, by hash when known, else moved aside
+        File.WriteAllText(B("ts3old-a.asi"), "legacy a");
+        File.WriteAllText(B("ts3old-b.asi"), "legacy b edited");
+        File.WriteAllText(B("ts3old-c.asi"), "legacy c");
+        File.WriteAllText(B("ts3other.asi"), "not ours");
+        Engine.LegacyModernization = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ts3old-a.asi"] = new[] { Verify.Sha256Of(B("ts3old-a.asi")) }, ["ts3old-b.asi"] = new[] { new string('0', 64) }, ["ts3old-c.asi"] = Array.Empty<string>(),
+        };
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, new FakeSource(payload) { ModVersion = "0.4.3" }, null, docs);
+        Engine.LegacyModernization = new(StringComparer.OrdinalIgnoreCase);
+        Check(!File.Exists(B("ts3old-a.asi")) && Read(B("ts3old-b.asi")) == "legacy b edited" && !File.Exists(B("ts3old-c.asi")) && File.Exists(Path.Combine(Manifest.DirOf(bin), "ts3old-c.asi.bak"))
+              && Read(B("ts3other.asi")) == "not ours", "modules: legacy names without a record: matching hash deleted, changed kept, no hash moved to the backup folder, other files untouched");
+        // uninstall: every recorded module goes, the rest stays
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, new FakeSource(payload) { ModVersion = "0.4.4", Modules = new[] { "ts3native-gfx.asi" } }, null, docs);
+        Engine.Remove(g, Components.Modernization, docs);
+        Check(!File.Exists(B("ts3native-gfx.asi")) && !File.Exists(B("ts3native.asi")) && Read(B("OtherMod.asi")) == "other" && Read(B("ts3native-extra.asi")) == "player edited"
+              && !Manifest.Load(bin).Files.Any(f => f.Component == Components.Modernization), "modules: Remove takes the recorded modules and leaves other files");
+        foreach (var f in new[] { "OtherMod.asi", "ts3native-extra.asi", "ts3old-b.asi", "ts3other.asi" }) File.Delete(B(f));
+        Mods.Trail = oldTrail;
+    }
+
     // 16. a read-only file does not stop a compatibility fix
     File.WriteAllText(B("ts3native.asi"), "ts3native");
     File.WriteAllText(B("Sims3Performance.asi"), "s3pp");
@@ -2143,6 +2195,7 @@ sealed class FakeSource : ISource
     public string ModVersion { get; init; } = "0.2.10";
     public string MonoPatcherPackage { get; init; } = "mp";
     public bool ModernizationExperimental { get; init; }
+    public string[] Modules { get; init; } = Array.Empty<string>(); // extra module files of the Modernization zip, in Game\Bin
 
     string Make(string rel, string text) { var p = Path.Combine(_dir, rel); Directory.CreateDirectory(Path.GetDirectoryName(p)!); File.WriteAllText(p, text); return p; }
 
@@ -2162,12 +2215,12 @@ sealed class FakeSource : ISource
                 (Make(@"mp\MonoPatcher.asi", "mp"), Path.Combine(b, "MonoPatcher.asi")),
                 (Make(@"mp\ld_MonoPatcher.package", MonoPatcherPackage), Path.Combine(Scan.Packages(docs), "MonoPatcher", "ld_MonoPatcher.package")),
             },
-            Components.Modernization => new()
+            Components.Modernization => new List<(string, string)>
             {
                 (Make(@"m\ts3native.asi", "ts3native"), Path.Combine(b, "ts3native.asi")),
                 (Make(@"m\ts3native.ini", "ini " + ModVersion), Path.Combine(b, "ts3native.ini")),
                 (Make("ts3fixes.package", "pkg"), Path.Combine(Scan.Packages(docs), "ts3fixes.package")),
-            },
+            }.Concat(Modules.Select(x => (Make(@"m\" + x, "module " + x), Path.Combine(b, x)))).ToList(),
             Components.Bridge => Bridge(b, conf),
             _ => throw new ArgumentException(c),
         };

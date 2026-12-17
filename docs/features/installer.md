@@ -218,6 +218,8 @@ Choices on the Components screen. They are pending changes until *Apply*. The la
   and writes the channel's own, since the switches differ between channels. When the release listing fails, the
   experimental channel shows no update and no channel change. Same-day builds (`-exp.YYYYMMDD.N`) count as newer by
   `N`. The status row shows the installed tag, with *Experimental* when it is one.
+- Sims 3 Modernization ships modules in one zip. Each file Setup places is recorded in `setup.json` with its SHA-256. On an update, a recorded file the new release no longer ships (a module renamed or dropped) is deleted when it still matches
+  that hash, kept and logged when the player changed it, and moved to `Apex Radiance backup` when the record has no hash (written by an older Setup). An install with no record is cleaned only of the exact names in `Engine.LegacyModernization`, by the same rule. The player's `ts3native.ini`, other mods, Mods and saves are never touched, and removal deletes every recorded file.
 - It runs as the player and asks for administrator rights once per change when `Game\Bin` is in a protected folder
   such as Program Files ([elevation](launcher/elevation.md)); it needs an internet connection to download.
 - Mods published outside GitHub are recognised and listed with a link to their official page, never downloaded. The

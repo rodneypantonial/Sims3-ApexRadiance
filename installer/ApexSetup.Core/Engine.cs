@@ -522,6 +522,7 @@ public static class Engine
             var asi = c == Components.Apex ? null : Known[c].FirstOrDefault(n => n.EndsWith(".asi"));
             var home = asi is null ? g.Bin : Path.GetDirectoryName(Scan.FindAsi(g.Bin, asi) ?? Path.Combine(g.Bin, asi))!;
             files = files.Select(f => Same(Path.GetDirectoryName(f.Dest)!, g.Bin) ? (f.Src, Path.Combine(home, Path.GetFileName(f.Dest))) : f).ToList();
+            var shipped = files.Select(f => f.Dest).ToList(); // (before ModsCopy leaves out a package that stays where the player moved it)
             p?.Report(new(0.5 + 0.48 * i / list.Count, "Copying {0}", c));
             try
             {
@@ -554,6 +555,7 @@ public static class Engine
                 }
                 if (Missing(sizes) is { Count: > 0 } gone) throw Antivirus(string.Join(", ", gone), g.Bin);
                 if (c == Components.Modernization) m.ModernizationChannel = src.ModernizationExperimental ? "experimental" : null;
+                if (c == Components.Modernization) CleanOldModules(m, g.Bin, docs, shipped);
                 if (c == Components.Bridge)
                     foreach (var conf in new[] { Path.Combine(g.Bin, "bridge.conf"), Path.Combine(g.Bin, ".trex", "bridge.conf") })
                         SetTargetProcess(conf, g.Exe);
@@ -704,11 +706,62 @@ public static class Engine
         // recorded before the copy: a copy that fails still leaves the backup linked to its file (setup.json is saved in a finally)
         if (owned is null) m.Files.Add(owned = new ManifestFile { Component = c, Path = to, Backup = backup });
         else owned.Component = c;
-        if (to.EndsWith(".package", StringComparison.OrdinalIgnoreCase)) owned.Sha256 = Verify.Sha256Of(from);
+        owned.Sha256 = Verify.Sha256Of(from); // (what CleanOldModules checks before it deletes the file in a later update)
         Fs.CreateDir(Path.GetDirectoryName(to)!);
         Fs.Copy(from, to);
         Placed(to);
         if (ini) Shipped(m, c, from, to);
+    }
+
+    // Exact names (relative to Game\Bin) an earlier Sims 3 Modernization release put there that no release ships now, for installs
+    // with no record of the files (setup.json from before it kept hashes, or put in by hand). Every release so far ships only
+    // ts3native.asi, ts3native.ini and ts3fixes.package, so the list starts empty: a release that renames or drops a module adds
+    // the old name here, with the SHA-256s it was released with when known.
+    public static Dictionary<string, string[]> LegacyModernization = new(StringComparer.OrdinalIgnoreCase);
+
+    // Sims 3 Modernization ships its modules in one zip; one a newer release no longer ships (renamed or dropped) must not linger.
+    // Only what Setup recorded for the component, or a LegacyModernization name, is touched: a file still as Setup placed it
+    // is deleted, one the player changed is kept (and left to them), one with no recorded hash is moved to the backup folder.
+    // Everything is logged to the trail; nothing else in Game\Bin or Mods is looked at.
+    static void CleanOldModules(Manifest m, string bin, string docs, IReadOnlyCollection<string> shipped)
+    {
+        var mods = Path.Combine(docs, "Mods");
+        bool Ships(string p) => shipped.Any(s => Same(s, p) || p.EndsWith(".shipped", StringComparison.OrdinalIgnoreCase) && Same(s, p[..^".shipped".Length])
+            // (a package the player moved within Mods is still the release's)
+            || Within(p, mods) && Path.GetFileName(s).Equals(Path.GetFileName(p), StringComparison.OrdinalIgnoreCase));
+        string Aside(string p)
+        {
+            var rel = (Within(p, bin) ? Path.GetRelativePath(bin, p) : Path.GetFileName(p)).Replace('\\', '_');
+            var to = Path.Combine(Manifest.DirOf(bin), rel + ".bak");
+            for (var k = 2; File.Exists(to); k++) to = Path.Combine(Manifest.DirOf(bin), rel + "-" + k + ".bak");
+            Fs.CreateDir(Manifest.DirOf(bin));
+            Fs.Move(p, to);
+            return to;
+        }
+        // hashes: what the file was released with; none known: moved aside
+        void Clean(string p, string[]? hashes, string what)
+        {
+            if (!File.Exists(p)) return;
+            if (hashes is { Length: > 0 })
+            {
+                if (hashes.Contains(Verify.Sha256Of(p), StringComparer.OrdinalIgnoreCase)) { Fs.Delete(p); Mods.Trail($"Sims 3 Modernization: removed {what} {Path.GetFileName(p)}, no longer shipped"); }
+                else Mods.Trail($"Sims 3 Modernization: kept {Path.GetFileName(p)}, no longer shipped but changed since it was installed");
+            }
+            else Mods.Trail($"Sims 3 Modernization: moved {Path.GetFileName(p)}, no longer shipped, to {Path.GetFileName(Aside(p))} in the backup folder (no hash known)");
+        }
+        foreach (var f in m.Files.Where(f => f.Component == Components.Modernization && !Ships(f.Path)).ToList())
+        {
+            if (f.Backup is not null || !Within(f.Path, bin, docs)) { Mods.Trail($"Sims 3 Modernization: left {Path.GetFileName(f.Path)} alone, no longer shipped"); continue; }
+            try { Clean(f.Path, f.Sha256 is { } h ? new[] { h } : null, "old module"); m.Files.Remove(f); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Engine.Log(e); } // (stays recorded: the next update or Remove tries again)
+        }
+        foreach (var (rel, hashes) in LegacyModernization)
+        {
+            var p = Path.Combine(bin, rel);
+            if (Ships(p) || m.Files.Any(f => Same(f.Path, p))) continue;
+            try { Clean(p, hashes, "legacy file"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Engine.Log(e); }
+        }
     }
 
     // the release's own copy of an ini the player edits, for the next update's merge (removed with the component)
