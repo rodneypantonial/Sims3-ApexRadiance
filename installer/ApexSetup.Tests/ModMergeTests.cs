@@ -50,11 +50,13 @@ static class ModMergeTests
     static string Sha(string p) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p)));
     // every file under a folder and its hash: the "no trace" check
     // (an antivirus drops and removes its own NAME.PACKAGE.tmp while scanning: not counted)
+    // a game's Documents folder and its folder in Backups (turned-off mods, merges), as one
     static Dictionary<string, string> Snap(string dir)
     {
         var o = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-            if (!f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) o[Path.GetRelativePath(dir, f)] = Sha(f);
+        foreach (var (root, tag) in new[] { (dir, ""), (Backups.Of(dir), "[Backups]") }.Where(x => Directory.Exists(x.Item1)))
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                if (!f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) o[tag + Path.GetRelativePath(root, f)] = Sha(f);
         return o;
     }
     // (not what an antivirus puts beside a file it scans and takes away at once)
@@ -97,6 +99,11 @@ static class ModMergeTests
     }
 
     static void CopyDir(string from, string to)
+    {
+        if (Directory.Exists(Backups.Of(from)) && !Backups.Of(from).StartsWith(from, StringComparison.OrdinalIgnoreCase)) CopyTree(Backups.Of(from), Backups.Of(to));
+        CopyTree(from, to);
+    }
+    static void CopyTree(string from, string to)
     {
         foreach (var f in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
         {
@@ -194,7 +201,7 @@ static class ModMergeTests
         File.WriteAllBytes(pic, [1, 2, 3]);
         ModNotes.SetPicture(m.Rel, pic);
         var store = rec.Dir;
-        string Kept(string n) => Path.Combine(store, P(n));
+        string Kept(string n) => Path.Combine(store, Path.GetFileName(P(n)));
         var (h1, h2, h3, hOld, hV2) = (Sha(Kept("e1")), Sha(Kept("e2")), Sha(Kept("e3")), Sha(m.Path), Sha(v2));
         MergeEdit Staged()
         {
@@ -375,19 +382,24 @@ static class ModMergeTests
         var ch = new MergeChoices();
         var apart = true;
         List<MergePlan> now = [];
-        MergePlan? own2 = null;
+        List<MergePlan> own2 = [];
+        // (as the dialog does: planned again while the rows say something the plan did not know)
         bool Plan(long part = long.MaxValue)
         {
-            var (o, l) = (ch.Order, ch.LeaveOut);
-            now = ModMerge.PlanParts(docs, chosen, "Dlg", Folder, false, o, l, part);
-            own2 = apart ? ModMerge.Plan(docs, now[0].Scripts.ToList(), "Dlg scripts", Folder, true, o, l) : null;
-            return ch.Take(now, own2, o, l);
+            for (var i = 0; i < 4; i++)
+            {
+                var (o, l) = (ch.Order, ch.LeaveOut);
+                now = ModMerge.PlanParts(docs, chosen, "Dlg", Folder, false, o, l, part);
+                own2 = apart ? ModMerge.PlanParts(docs, now[0].Scripts.ToList(), "Dlg scripts", Folder, true, o, l, part) : [];
+                if (ch.Take(now, own2, o, l)) return true;
+            }
+            return false;
         }
         MergeChoice Row(string n) => ch.Rows.Single(r => r.Mod.Rel == Rel(n));
-        List<string> In() => now.Concat(own2 is null ? [] : [own2]).SelectMany(p => p.Inputs).Select(m => Path.GetFileNameWithoutExtension(m.Name)).ToList();
-        check(Plan() && ch.Rows.Count == 7 && ch.Rows.Take(4).All(r => r.Undecided && !r.In) && Row("p2").Meets is { Resources: 1, Outside.Count: 0 } pm && pm.With.Single() is { Value: 1 } pw && pw.Key == Rel("p4")
-            && Row("p1").Meets is null && Row("p1").In && Row("s1").Scripts && !Row("p2").Scripts && Row("s1").Meets!.With.ContainsKey(Rel("s3")) && In().SequenceEqual(["p1", "p3", "s2"]),
-            "dialog: the mods that conflict come first, say with whom and in how many resources, and stay out until decided on");
+        List<string> In() => now.Concat(own2).SelectMany(p => p.Inputs).Select(m => Path.GetFileNameWithoutExtension(m.Name)).ToList();
+        check(Plan() && ch.Rows.Count == 7 && ch.Rows.Take(4).All(r => r.Meets is not null && r.In) && Row("p2").Meets is { Resources: 1, Outside.Count: 0 } pm && pm.With.Single() is { Value: 1 } pw && pw.Key == Rel("p4")
+            && Row("p1").Meets is null && Row("p1").In && Row("s1").Scripts && !Row("p2").Scripts && Row("s1").Meets!.With.ContainsKey(Rel("s3")) && In().Count == 7,
+            "dialog: the mods that conflict come first, say with whom and in how many resources, and go in by the order");
         // a conflict not known when the plan was asked for: not silently in
         Row("p1").Pick = true;
         check(!ch.Take(now, own2, [Rel("p3"), Rel("p1"), Rel("s2")], []), "dialog: a plan made for another order is not taken as the one on screen");
@@ -405,6 +417,10 @@ static class ModMergeTests
         apart = true;
         Plan();
         check(Plan() && ch.Rows.Count == 7 && Row("s1").Pick == true && In().Count == 6 && ch.Others(now, own2).Count == 0, "dialog: script mods that come back keep their choice");
+        var whole2 = own2[0].OutputBytes;
+        // (three script mods, two of them clashing: in parts, the pair is one part and the third stays as it is)
+        check(Plan(whole2 * 3 / 4) && own2.All(p => p.OutputBytes <= whole2 * 3 / 4) && own2.Sum(p => p.Inputs.Count) == 2, $"dialog: in parts, the script mods' package is in parts too ({string.Join(", ", own2.Select(p => $"{p.Name} {p.OutputBytes}"))})");
+        Plan();
         File.Delete(Path.Combine(mods, P("s3")));
         var put = Path.Combine(mods, P("p1"));
         var (stamp, key1) = (File.GetLastWriteTimeUtc(put), ModViewPrefs.LaterKey(M("p1")));
@@ -429,7 +445,7 @@ static class ModMergeTests
         Make("hair_V3", Raw(50, 50, "h-new"), Raw(51, 51, "h2"), Raw(52, 52, "extra"));
         Make("Hair v4", Raw(50, 50, "h-4"), Raw(51, 51, "h2"));
         Make("Hair v1", Raw(50, 50, "h-older"), Raw(51, 51, "h2"));
-        File.Copy(Path.Combine(updStore, P("Hair v2")), Path.Combine(mods, P("Copy of hair")));
+        File.Copy(Path.Combine(updStore, "Hair v2.package"), Path.Combine(mods, P("Copy of hair")));
         Make("Chair 2", Raw(60, 60, "c2"));
         Pkg(Path.Combine(mods, @"Packages\hair V2.package"), Raw(70, 70, "another mod"));
         Make("Couch remake", Raw(80, 80, "s2"), Raw(81, 81, "s"), Raw(82, 82, "s"), Raw(83, 83, "s"));
@@ -440,10 +456,10 @@ static class ModMergeTests
             .Append(new ModFile(Path.Combine(mods, @"Packages\hair V2.package"), @"Mods\Packages\hair V2.package", 0, ModKind.Package, true, false)).Append(upd).ToList();
         var byName = ModMerge.Updates(docs, loose);
         var withGame = ModMerge.Updates(docs, loose, gi);
-        check(byName.Count == 2 && byName.Single(u => u.Same) is { Newer.Name: "Copy of hair.package" } && byName.Single(u => !u.Same) is { Newer.Name: "Hair v4.package" } hair && hair.Original.Rel == Rel("Hair v2") && hair.Merged.Path == upd.Path,
-            "updates: a file named like a mod of a merge, with a higher version and resources in common, is its newer version (the newest of several); the same file again is said to be inside; an older version, a numbered sibling and a namesake with nothing in common are nothing "
+        check(byName.Count == 3 && byName.Where(u => u.Same).Select(u => u.Newer.Name).Order().SequenceEqual(["Copy of hair.package", "Hair v1.package"]) && byName.Single(u => !u.Same) is { Newer.Name: "Hair v4.package" } hair && hair.Original.Rel == Rel("Hair v2") && hair.Merged.Path == upd.Path,
+            "updates: a file named like a mod of a merge, with a higher version and resources in common, is its newer version (the newest of several); the same file again and an older version are said to load beside it; a numbered sibling and a namesake with nothing in common are nothing "
             + string.Join(", ", byName.Select(u => u.Newer.Name)));
-        check(withGame.Count == 3 && withGame.Single(u => u.Newer.Name == "Couch remake.package") is { Same: false } couch && couch.Original.Rel == Rel("Sofa") && !withGame.Any(u => u.Newer.Name == "SkinB.package"),
+        check(withGame.Count == 4 && withGame.Single(u => u.Newer.Name == "Couch remake.package") is { Same: false } couch && couch.Original.Rel == Rel("Sofa") && !withGame.Any(u => u.Newer.Name == "SkinB.package"),
             "updates: with the game's index, a file that holds nearly all of a mod's own resources, changed and newer, is its newer version under any name; another replacement of the same game items is not");
         check(ModMerge.NameKeyOf("My_Mod v1.2b.package") == ModMerge.NameKeyOf("my mod (2).package") && ModMerge.NameKeyOf("Mod-1.69.package") == "mod" && ModMerge.NameKeyOf("Hair 1.package") != ModMerge.NameKeyOf("Hair 2.package") && ModMerge.NameKeyOf("Luv2.package") == "luv2",
             "updates: a name is compared without its version, case, spaces and underscores; a bare number is part of the name");
@@ -460,15 +476,15 @@ static class ModMergeTests
         check(ModMerge.Now(docs, upHair, loose.Select(m => m == upd ? renamed : m).ToList())?.Merged == renamed, "updates: one found earlier follows its merge to a new name");
         ModMerge.Moved(docs, renamed.Rel, upd.Rel);
         var hV4 = Sha(Path.Combine(mods, P("Hair v4")));
-        var hHair = Sha(Path.Combine(updStore, P("Hair v2")));
+        var hHair = Sha(Path.Combine(updStore, "Hair v2.package"));
         var updated = ModMerge.Update(docs, withGame.Where(u => !u.Same).ToList()).Remerged!.Merged;
-        check(Names(ModMerge.Info(updated)!).SequenceEqual(["Couch remake", "SkinA", "Chair 1", "Hair v4"]) && Text(updated.Path, 50) == "h-4" && !File.Exists(Path.Combine(mods, P("Hair v4"))) && Sha(Path.Combine(updStore, P("Hair v4"))) == hV4
+        check(Names(ModMerge.Info(updated)!).SequenceEqual(["Couch remake", "SkinA", "Chair 1", "Hair v4"]) && Text(updated.Path, 50) == "h-4" && !File.Exists(Path.Combine(mods, P("Hair v4"))) && Sha(Path.Combine(updStore, "Hair v4.package")) == hV4
             && Binned().Contains(hHair) && Files(recycled).Length == 3 && File.Exists(Path.Combine(mods, P("hair_V3"))),
             "updates: the newer files take their older versions' places in the merge in one change, the old ones to the Recycle Bin " + string.Join(", ", Names(ModMerge.Info(updated)!)));
         check(ModMerge.Now(docs, upHair, loose.Append(updated).ToList()) is null, "updates: one already made no longer holds");
         var v5 = Path.Combine(downloads, "Hair v5.package");
         Pkg(v5, Raw(50, 50, "h-5"), Raw(51, 51, "h2"));
-        check(ModMerge.Updates(docs, [ModMerge.Outside(v5)]) is [{ Same: false, Newer.Path: var np }] && np == v5 && ModMerge.Updates(docs, [ModMerge.Outside(Path.Combine(updStore, P("Hair v4")))]).Count == 0,
+        check(ModMerge.Updates(docs, [ModMerge.Outside(v5)]) is [{ Same: false, Newer.Path: var np }] && np == v5 && ModMerge.Updates(docs, [ModMerge.Outside(Path.Combine(updStore, "Hair v4.package"))]).Count == 0,
             "updates: a file from outside Mods is checked the same way; a merge's own kept copy is no candidate");
         check(Throws<SetupException>(() => ModMerge.Update(docs, byName.Where(u => u.Same).ToList())), "updates: nothing to update is said, not done");
     }
@@ -492,16 +508,17 @@ static class ModMergeTests
         // can an antivirus's own file that is gone again)
         void Shot(string from, string to)
         {
-            foreach (var f in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
-                try { var t = Path.Combine(to, Path.GetRelativePath(from, f)); Directory.CreateDirectory(Path.GetDirectoryName(t)!); File.Copy(f, t); }
-                catch (IOException) { }
+            foreach (var (a, b) in new[] { (from, to), (Backups.Of(from), Backups.Of(to)) }.Where(x => Directory.Exists(x.Item1)))
+                foreach (var f in Directory.EnumerateFiles(a, "*", SearchOption.AllDirectories))
+                    try { var t = Path.Combine(b, Path.GetRelativePath(a, f)); Directory.CreateDirectory(Path.GetDirectoryName(t)!); File.Copy(f, t); }
+                    catch (IOException) { }
         }
         // (the test's Recycle Bin; an antivirus's own file beside one it scans is not counted)
         void Empty() { foreach (var f in Files(recycled)) try { File.Delete(f); } catch (IOException) { } }
         // (a later start of the launcher: what an earlier run left is older than it)
         void Restart(string docs)
         {
-            foreach (var f in Files(docs, "*.tmp-*", SearchOption.AllDirectories))
+            foreach (var f in new[] { docs, Backups.Of(docs) }.Where(Directory.Exists).SelectMany(d => Files(d, "*.tmp-*", SearchOption.AllDirectories)))
                 try { File.SetLastWriteTime(f, DateTime.Now.AddDays(-1)); } catch (IOException) { } // (an antivirus's own file beside one it scans, gone again)
             ModMerge.Recover(docs);
         }
@@ -553,7 +570,7 @@ static class ModMergeTests
                 return e;
             }
             var said = $"seed {pick} ({string.Join(" ", acts.Select(x => x.N + x.A + x.With))}; in {string.Join(" ", adds)}; {name}; {(order is null ? "" : "ordered")}; {(on ? "on" : "off")})";
-            string Kept(string n) => Sha(Path.Combine(ModMerge.Folder(docs), "Pack", F, n + ".package"));
+            string Kept(string n) => Sha(Path.Combine(ModMerge.Folder(docs), "Pack", n + ".package"));
             // what must still be somewhere after the change: every mod but those sent to the Recycle Bin
             var stay = acts.Where(x => x.A is 0 or 1 or 2).Select(x => Kept(x.N)).Concat(adds.Concat(acts.Where(x => x.A == 6).Select(x => x.With!)).Select(n => Sha(At(docs, n).Path))).ToList();
             var replaced = acts.Where(x => x.A >= 4).Select(x => Kept(x.N)).ToList();
@@ -691,8 +708,26 @@ static class ModMergeTests
         }
     }
 
+    // whom a conflict with a merge is about: the originals that share a resource with the other file, not the rest
+    static void RunHolding(Action<bool, string> check)
+    {
+        var dir = Directory.CreateTempSubdirectory("ApexMergeHolding-").FullName;
+        try
+        {
+            Pkg(Path.Combine(dir, "A.package"), Raw(1, 1, "a"), Raw(3, 3, "shared"));
+            Pkg(Path.Combine(dir, "B.package"), Raw(4, 4, "b"));
+            Pkg(Path.Combine(dir, "C.package"), Raw(3, 3, "other"));
+            Pkg(Path.Combine(dir, "Outside.package"), Raw(3, 3, "mine"), Raw(9, 9, "x"));
+            var rec = new MergeRecord { Dir = dir, Originals = new[] { "A", "B", "C", "Gone" }.Select(n => new MergeOriginal { Rel = $@"Mods\Packages\{n}.package", Stored = n + ".package" }).ToList() };
+            check(ModMerge.Holding(rec, [Path.Combine(dir, "Outside.package")]) is ["A", "C"],
+                "merge holding: the mods in a merge that share a resource with the other file are named, in the merge's order; one gone is left out");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     public static void Run(Action<bool, string> check)
     {
+        RunHolding(check);
         var root = Path.Combine(Path.GetTempPath(), "ApexMergeTest-" + Guid.NewGuid().ToString("N")[..8]);
         var oldLocal = Paths.LocalAppData;
         var oldRecycle = ModMerge.Recycle;
@@ -812,11 +847,75 @@ static class ModMergeTests
                 && ModPriority.Moves(docs, M(P("k1")), [M(B)]) is [var up1, var dn] && up1.Folder == "Overrides" && dn.Folder == "Packages" && dn.Mod.Name == "b.package"
                 && ModPriority.Moves(docs, M(P("k1")) with { Locked = true }, [M(P("k2"))]) is null,
                 "priority: the mod goes to the folder Resource.cfg puts first, or the other one down when it is there already");
+            var sameName = Path.Combine(Mods.Disabled(docs), "Overrides", "k2.package");
+            Directory.CreateDirectory(Path.GetDirectoryName(sameName)!);
+            File.WriteAllText(sameName, "another k2");
+            var blocked = ModPriority.Moves(docs, M(P("k2")), [M(P("k1"))]);
+            File.Delete(sameName);
+            check(blocked is null || !blocked.Any(x => x.Mod.Name == "k2.package" && x.Folder == "Overrides"),
+                "priority: a mod never moves to a folder that holds a file of its name, on or off");
             var wasAll = Snap(docs);
             var put = ModPriority.Apply(docs, upM!);
             var there = File.Exists(Path.Combine(mods, @"Overrides\k2.package")) && !File.Exists(Path.Combine(mods, P("k2")));
             ModPriority.Back(docs, put);
             check(there && Same(wasAll, Snap(docs)), "priority: the file moves and the undo puts it back identical");
+            // stress: priority switched back and forth many times, each from the files as they are now; then every undo in turn
+            {
+                var cur = new Dictionary<string, ModFile> { ["k1"] = M(P("k1")), ["k2"] = M(P("k2")) };
+                var bytes = cur.ToDictionary(x => x.Key, x => File.ReadAllBytes(x.Value.Path));
+                var undo = new Stack<List<(ModFile Mod, string From)>>();
+                var rng = new Random(7);
+                var ok = true;
+                for (var i = 0; i < 40 && ok; i++)
+                {
+                    var (w, o) = rng.Next(2) == 0 ? ("k1", "k2") : ("k2", "k1");
+                    var mv = ModPriority.Moves(docs, cur[w], [cur[o]]);
+                    if (mv is null) { ok = false; break; }
+                    var done = ModPriority.Apply(docs, mv);
+                    undo.Push(done);
+                    foreach (var (m, _) in done) cur[Path.GetFileNameWithoutExtension(m.Name)] = m;
+                    ok = ModPriority.Moves(docs, cur[w], [cur[o]]) is { Count: 0 } && ModPriority.Moves(docs, cur[o], [cur[w]]) is { Count: > 0 }
+                        && cur.All(x => File.Exists(x.Value.Path) && File.ReadAllBytes(x.Value.Path).SequenceEqual(bytes[x.Key]))
+                        && Directory.EnumerateFiles(mods, "k?.package", SearchOption.AllDirectories).Count(f => Path.GetFileName(f) is "k1.package" or "k2.package") == 2;
+                }
+                // a move worked out from files that have moved since: refused, nothing moved
+                var stressSnap = Snap(docs);
+                var refused = false;
+                if (!File.Exists(M(P("k1")).Path) || !File.Exists(M(P("k2")).Path))
+                    try { ModPriority.Apply(docs, [(M(P("k1")), "Overrides"), (M(P("k2")), "Packages")]); } catch (Exception e) when (e is IOException or SetupException) { refused = true; }
+                else refused = true; // (back where they started: nothing stale to try)
+                var untouched = Same(stressSnap, Snap(docs));
+                try { while (undo.Count > 0) ModPriority.Back(docs, undo.Pop()); }
+                catch (Exception e) when (e is IOException or SetupException) { ok = false; }
+                check(ok && refused && untouched && Same(wasAll, Snap(docs)),
+                    "priority: 40 switches each leave the chosen mod first with both files whole; a stale move changes nothing; every undo restores the start");
+            }
+            // a folder above Overrides (another mod's) and one just under Packages (kept for tests): switching back and forth
+            // swaps the two mods between their own folders, and never walks either into those (2026-12-03, a player's
+            // StoreFixes_All in TinyUIFix)
+            {
+                var cfgPath = Path.Combine(mods, "Resource.cfg");
+                var cfgWas = File.ReadAllText(cfgPath);
+                File.WriteAllText(cfgPath, "Priority 1100\nPackedFile Top/*/*.package\nPriority 1000\nPackedFile Overrides/*/*.package\nPriority 500\nPackedFile Packages/*/*.package\nPriority 499\nPackedFile Test/*/*.package\n");
+                Pkg(Path.Combine(mods, @"Overrides\Store\fix.package"), Raw(40, 40, "fix"));
+                Pkg(Path.Combine(mods, @"Packages\River\items.package"), Raw(40, 40, "items"));
+                var cur = new Dictionary<string, ModFile> { ["fix"] = M(@"Overrides\Store\fix.package"), ["items"] = M(@"Packages\River\items.package") };
+                var first = ModPriority.Moves(docs, cur["items"], [cur["fix"]]);
+                var swapped = first is { Count: 2 } && first.Any(x => x.Mod.Name == "items.package" && x.Folder == @"Overrides\River")
+                              && first.Any(x => x.Mod.Name == "fix.package" && x.Folder == @"Packages\Store");
+                var stays = true;
+                for (var i = 0; i < 20 && stays; i++)
+                {
+                    var (w, o) = i % 2 == 0 ? ("items", "fix") : ("fix", "items");
+                    if (ModPriority.Moves(docs, cur[w], [cur[o]]) is not { } mv) { stays = false; break; }
+                    foreach (var (m, _) in ModPriority.Apply(docs, mv)) cur[Path.GetFileNameWithoutExtension(m.Name)] = m;
+                    stays = cur.Values.All(m => m.Rel.StartsWith(@"Mods\Overrides\", StringComparison.Ordinal) || m.Rel.StartsWith(@"Mods\Packages\", StringComparison.Ordinal))
+                            && ModPriority.Moves(docs, cur[w], [cur[o]]) is { Count: 0 };
+                }
+                foreach (var m in cur.Values) File.Delete(m.Path);
+                File.WriteAllText(cfgPath, cfgWas);
+                check(swapped && stays, "priority: with a folder above and one below, the two mods swap between their own folders, 20 switches never leave them");
+            }
             // the packages' name lists become one with every name
             static byte[] Names(params (ulong Id, string N)[] l)
             {
@@ -844,28 +943,148 @@ static class ModMergeTests
             // a merged file renamed outside the launcher is found again
             var moved = busy with { Path = Path.Combine(mods, P("My CC")), Rel = Path.Combine("Mods", P("My CC")) };
             File.Move(busy.Path, moved.Path);
-            check(ModMerge.Orphans(docs).Count == 1, "merge: a merge whose file is not found keeps mods that are told");
-            ModMerge.Recover(docs);
-            check(ModMerge.IsMerged(moved) && ModMerge.Orphans(docs).Count == 0, "merge: a merged file renamed outside the launcher is found by its content");
+            check(ModMerge.Orphans(docs).Count == 0 && ModMerge.IsMerged(moved), "merge: a merged file renamed outside the launcher is found by its content, never told gone");
             // one deleted outside the launcher: its mods are told and go back, beside a different file that took a place
             File.Delete(moved.Path);
-            var own = File.ReadAllBytes(Path.Combine(ModMerge.Folder(docs), "Busy", P("k3")));
+            var own = File.ReadAllBytes(Path.Combine(ModMerge.Folder(docs), "Busy", Path.GetFileName(P("k3"))));
             File.WriteAllText(Path.Combine(mods, P("k3")), "newer");
             var told2 = ModMerge.Orphans(docs).Single();
             check(told2.Files.Count == 2 && ModMerge.PutBack(docs, told2) == 2 && File.ReadAllText(Path.Combine(mods, P("k3"))) == "newer" && File.Exists(Path.Combine(mods, P("k4")))
-                && Files(Path.Combine(mods, "Packages"), "k3*.package").Any(f => File.ReadAllBytes(f).AsSpan().SequenceEqual(own)) && ModMerge.Orphans(docs).Count == 0 && NoStore(),
-                "merge: the mods of a merge that is gone go back, beside a newer file of the same name");
+                && Files(Path.Combine(mods, "Packages"), "k3*.package").Length == 1 && Files(Path.Combine(Mods.Disabled(docs), "Packages"), "k3*.package").Any(f => File.ReadAllBytes(f).AsSpan().SequenceEqual(own))
+                && ModMerge.Orphans(docs).Count == 0 && NoStore(),
+                "merge: the mods of a merge that is gone go back; one whose place holds a newer file goes back turned off, never beside it");
+            // the same mod loaded from another folder: put back, split or taken out, it never loads twice
+            {
+                var core = Path.Combine(mods, "Packages", "Core");
+                void Two() { Pkg(Path.Combine(mods, P("Mono")), Raw(31, 31, "mono")); Pkg(Path.Combine(mods, P("Posey")), Raw(32, 32, "pose")); }
+                void Elsewhere() { Pkg(Path.Combine(core, "Mono.package"), Raw(31, 31, "mono")); Pkg(Path.Combine(core, "Posey v2.package"), Raw(32, 32, "pose 2")); }
+                ModFile Twice() => ModMerge.Run(ModMerge.Plan(docs, [M(P("Mono")), M(P("Posey"))], "Twice", "Packages", false), null, default).Merged;
+                bool Once(string what) => !File.Exists(Path.Combine(mods, P("Mono"))) && !File.Exists(Path.Combine(mods, P("Posey"))) && File.Exists(Path.Combine(core, "Mono.package"))
+                    && File.Exists(Path.Combine(core, "Posey v2.package")) && (what == "bin" || File.Exists(Path.Combine(Mods.Disabled(docs), P("Posey")))) && NoStore();
+                void Clean() { Directory.Delete(core, true); foreach (var f in Files(Path.Combine(Mods.Disabled(docs), "Packages"), "Posey*")) File.Delete(f); }
+                Two();
+                var lostTwice = Twice();
+                File.Delete(lostTwice.Path);
+                Elsewhere();
+                check(ModMerge.PutBack(docs, ModMerge.Orphans(docs).Single()) == 2 && Once("put back"),
+                    "merge: put back, a mod the game loads from another folder goes (the same bytes) or comes back off (another version)");
+                Clean();
+                Two();
+                var split = Twice();
+                Elsewhere();
+                var back = ModMerge.Split(docs, split);
+                check(Once("split") && back.Single(m => m.Name == "Posey.package") is { Enabled: false } && back.Single(m => m.Name == "Mono.package").Path == Path.Combine(core, "Mono.package"),
+                    "merge: split, a mod the game loads from another folder stays there alone (the same bytes) or comes back off (another version)");
+                Clean();
+                Two();
+                var taken = Twice();
+                Elsewhere();
+                var outPlan = ModMerge.PlanEdit(docs, taken, new MergeEdit { Out = { [Path.Combine("Mods", P("Mono"))] = TakeOutTo.On, [Path.Combine("Mods", P("Posey"))] = TakeOutTo.On } });
+                ModMerge.Run(outPlan);
+                check(Once("bin") && File.Exists(Path.Combine(Mods.Disabled(docs), P("Posey"))) && !File.Exists(taken.Path),
+                    "merge: taken out to on, a mod the game loads from another folder goes to the Recycle Bin (the same bytes) or comes back off (another version)");
+                Clean();
+                // turned on by hand while the game loads it from another folder: it stays off
+                Two();
+                Elsewhere();
+                var offMono = M(P("Mono")) with { Path = Mods.SetEnabled(M(P("Mono")), false, docs), Enabled = false };
+                var refused = false;
+                try { Mods.SetEnabled(offMono, true, docs, ModMerge.LoadedPackages(docs)); }
+                catch (SetupException) { refused = true; }
+                check(refused && File.Exists(offMono.Path) && !File.Exists(Path.Combine(mods, P("Mono"))), "mods: a mod turned on while the game loads it from another folder stays off");
+                File.Delete(offMono.Path);
+                File.Delete(Path.Combine(mods, P("Posey")));
+                Clean();
+                // the same bytes back at its own place: turned on, the off copy goes and the mod is on
+                Two();
+                var offPosey = M(P("Posey")) with { Path = Mods.SetEnabled(M(P("Posey")), false, docs), Enabled = false };
+                Pkg(Path.Combine(mods, P("Posey")), Raw(32, 32, "pose"));
+                var onAgain = Mods.SetEnabled(offPosey, true, docs, ModMerge.LoadedPackages(docs));
+                check(onAgain == Path.Combine(mods, P("Posey")) && !File.Exists(offPosey.Path), "mods: turned on beside the same bytes at its own place, the off copy goes and the mod is on");
+                File.Delete(Path.Combine(mods, P("Mono")));
+                File.Delete(Path.Combine(mods, P("Posey")));
+                // the uninstall leaves off a mod the game loads from another folder (a Documents of its own: it turns every mod on)
+                {
+                    var docs2 = Path.Combine(root, "Docs2");
+                    var mods2 = Path.Combine(docs2, "Mods");
+                    Pkg(Path.Combine(mods2, "Packages", "Core", "Mono.package"), Raw(31, 31, "mono"));
+                    Pkg(Path.Combine(mods2, P("Mono")), Raw(31, 31, "mono"));
+                    Pkg(Path.Combine(mods2, P("Posey")), Raw(32, 32, "pose"));
+                    File.WriteAllText(Path.Combine(mods2, "Resource.cfg"), "Priority 500\nPackedFile Packages/*.package\nPackedFile Packages/*/*.package\n");
+                    ModFile M2(string rel) => new(Path.Combine(mods2, rel), Path.Combine("Mods", rel), 0, ModKind.Package, true, false);
+                    var offMono2 = Mods.SetEnabled(M2(P("Mono")), false, docs2);
+                    Mods.SetEnabled(M2(P("Posey")), false, docs2);
+                    Mods.EnableAll(new Game(root, root, "TS3.exe", Edition.EA, "1.69.47"), docs2);
+                    check(File.Exists(offMono2) && !File.Exists(Path.Combine(mods2, P("Mono"))) && File.Exists(Path.Combine(mods2, P("Posey"))),
+                        "mods: the uninstall turns every mod back on but one the game loads from another folder");
+                    Wipe(docs2);
+                    if (Directory.Exists(Mods.Disabled(docs2))) Wipe(Mods.Disabled(docs2));
+                }
+                // a split cut off after an original went back off beside another version is resumed
+                Two();
+                var cutSplit = Twice();
+                Elsewhere();
+                Directory.CreateDirectory(Path.Combine(Mods.Disabled(docs), "Packages"));
+                File.Move(Path.Combine(ModMerge.Folder(docs), "Twice", "Posey.package"), Path.Combine(Mods.Disabled(docs), P("Posey")));
+                var resumed = ModMerge.Split(docs, cutSplit);
+                check(Once("split") && resumed.Single(m => m.Name == "Posey.package") is { Enabled: false } && !File.Exists(cutSplit.Path),
+                    "merge: a split cut off after an original went back off is resumed");
+                Clean();
+                // a loose copy loads twice only beside a merge that is on, and a copy of a mod another merge keeps stays out of a new merge
+                Two();
+                var offTwice = Twice();
+                Elsewhere();
+                var looseMono = M(Path.Combine("Packages", "Core", "Mono.package"));
+                var twiceOn = ModMerge.Updates(docs, [looseMono]).Any(u => u.Same);
+                var again2 = ModMerge.Plan(docs, [looseMono, M(Path.Combine("Packages", "Core", "Posey v2.package"))], "Again", "Packages", false);
+                var offTwiceFile = offTwice with { Path = Mods.SetEnabled(offTwice, false, docs), Enabled = false };
+                var twiceOff = ModMerge.Updates(docs, [looseMono]).Any(u => u.Same);
+                check(twiceOn && !twiceOff, "merge: a mod loose beside its merge loads twice only while the merge is on");
+                check(again2.Skipped.Any(x => x.Mod.Name == "Mono.package" && x.Reason.Key == "A copy is also inside {0}." && x.Reason.Args[0] == "Twice"),
+                    "merge: a copy of a mod another merge keeps stays out of a new merge");
+                ModMerge.Split(docs, offTwiceFile);
+                foreach (var f in Files(Path.Combine(Mods.Disabled(docs), "Packages"), "*")) File.Delete(f);
+                Clean();
+                // two builds of one script assembly never go into one merge
+                var (asmA, asmB) = (ModConflicts.S3saWrap(ModConflictsTests.Asm("OneAsm", Guid.NewGuid(), [])), ModConflicts.S3saWrap(ModConflictsTests.Asm("OneAsm", Guid.NewGuid(), [])));
+                Pkg(Path.Combine(mods, P("Build1")), (ModConflicts.TypeS3sa, 41, asmA, false, asmA.Length));
+                Pkg(Path.Combine(mods, P("Build2")), (ModConflicts.TypeS3sa, 42, asmB, false, asmB.Length));
+                var builds = ModMerge.Plan(docs, [M(P("Build1")), M(P("Build2"))], "Builds", "Packages", true);
+                check(builds.Skipped.Any(x => x.Mod.Name == "Build2.package" && x.Reason.Key == ModMerge.ClashReason) && builds.Inputs.Count == 1,
+                    "merge: two builds of one script assembly never go into one merge");
+                File.Delete(Path.Combine(mods, P("Build1")));
+                File.Delete(Path.Combine(mods, P("Build2")));
+                // a copy into the store cut short (another drive, the power gone) while the mod stayed whole at its place
+                Two();
+                var cutShort = Twice();
+                var keptMono = Path.Combine(ModMerge.Folder(docs), "Twice", "Mono.package");
+                File.Copy(keptMono, Path.Combine(mods, P("Mono")));
+                File.WriteAllBytes(keptMono, File.ReadAllBytes(keptMono)[..40]);
+                File.Delete(cutShort.Path);
+                check(ModMerge.PutBack(docs, ModMerge.Orphans(docs).Single()) == 2 && Files(Path.Combine(mods, "Packages"), "Mono*").Length == 1
+                    && Files(Path.Combine(Mods.Disabled(docs), "Packages"), "Mono*").Length == 0 && File.Exists(Path.Combine(mods, P("Posey"))) && NoStore(),
+                    "merge: put back, a kept copy cut short goes when the mod is whole at its place");
+                foreach (var n in new[] { "Mono", "Posey" }) File.Delete(Path.Combine(mods, P(n)));
+                // an old store copied to another drive: whole, checked, then gone where it was
+                var across = Path.Combine(root, "Across");
+                Pkg(Path.Combine(across, "from", "Old", "a.package"), Raw(1, 1, "a"));
+                File.WriteAllText(Path.Combine(across, "from", "Old", "merge.json"), "{}");
+                Directory.CreateDirectory(Path.Combine(across, "tmp", "half"));
+                ModMerge.CopyAcross(Path.Combine(across, "from", "Old"), Path.Combine(across, "to", "Old"), Path.Combine(across, "tmp"));
+                check(!Directory.Exists(Path.Combine(across, "from", "Old")) && File.Exists(Path.Combine(across, "to", "Old", "a.package")) && File.Exists(Path.Combine(across, "to", "Old", "merge.json"))
+                    && !Directory.Exists(Path.Combine(across, "tmp")), "merge: an old store moved to another drive is copied whole, then deleted where it was");
+            }
             // a merge of an older launcher that kept one copy of what two mods hold differently: told, with the mod that lost it
             var older1 = ModMerge.Run(ModMerge.Plan(docs, [M(P("k5")), M(P("k4"))], "Lossy", "Packages", false), null, default).Merged;
             var store1 = Path.Combine(ModMerge.Folder(docs), "Lossy");
             var json1 = File.ReadAllText(Path.Combine(store1, "merge.json"));
-            var k4Was = File.ReadAllBytes(Path.Combine(store1, P("k4")));
-            Pkg(Path.Combine(store1, P("k4")), Raw(25, 25, "changed"));
+            var k4Was = File.ReadAllBytes(Path.Combine(store1, Path.GetFileName(P("k4"))));
+            Pkg(Path.Combine(store1, Path.GetFileName(P("k4"))), Raw(25, 25, "changed"));
             check(ModMerge.Lost(docs).Count == 0, "merge: one made now is not checked for lost parts");
             File.WriteAllText(Path.Combine(store1, "merge.json"), json1.Replace("\"Version\": 2", "\"Version\": 1").Replace("\"Version\":2", "\"Version\":1"));
             ModMerge.Recover(docs);
             check(ModMerge.Lost(docs) is [var lost1] && lost1.Mods.SequenceEqual(["k4"]) && lost1.Merged.Path == older1.Path, "merge: an older one that lost a part says which mod's");
-            File.WriteAllBytes(Path.Combine(store1, P("k4")), k4Was);
+            File.WriteAllBytes(Path.Combine(store1, Path.GetFileName(P("k4"))), k4Was);
             ModMerge.Split(docs, older1);
             // a record that can't be read (a power cut): its mods are told too; Remove with everything leaves nothing kept
             var lostRec = ModMerge.Run(ModMerge.Plan(docs, [M(P("k5")), M(P("k4"))], "Lost rec", "Packages", false), null, default).Merged;
@@ -929,7 +1148,7 @@ static class ModMergeTests
                     "merge: every resource's stored bytes read back equal, compressed and uncompressed, the winner's copy of the shared key, all five steps reported (a cancel in the move ignored)");
                 var store = Path.Combine(ModMerge.Folder(docs), "Merged One");
                 var listed = Mods.List(new Game(root, root, "TS3.exe", Edition.EA, "1.69.47"), docs, kinds: false);
-                check(File.Exists(Path.Combine(store, A)) && File.Exists(Path.Combine(store, B)) && File.Exists(Path.Combine(store, "merge.json")) && !File.Exists(Path.Combine(mods, A))
+                check(File.Exists(Path.Combine(store, Path.GetFileName(A))) && File.Exists(Path.Combine(store, Path.GetFileName(B))) && File.Exists(Path.Combine(store, "merge.json")) && !File.Exists(Path.Combine(mods, A))
                     && !listed.Any(m => m.Path.StartsWith(ModMerge.Folder(docs))) && listed.Any(m => m.Rel == res.Merged.Rel) && !ModLibrary.Folders(docs).Any(f => f.StartsWith(ModMerge.FolderName)),
                     "merge: originals kept in Merged (Apex Launcher) next to Mods, at their places, out of the mod list and the folder list");
                 check(ModMerge.IsMerged(res.Merged) && ModMerge.Info(res.Merged)!.Originals.Count == 2 && ModNotes.Get(Path.Combine("Mods", A)) is null
@@ -940,7 +1159,7 @@ static class ModMergeTests
                 File.WriteAllText(Path.Combine(mods, A), "other");
                 var refused = false;
                 try { ModMerge.Split(docs, res.Merged); } catch (SetupException e) { refused = e.Message.Contains(A); }
-                check(refused && File.Exists(res.Merged.Path) && File.Exists(Path.Combine(store, A)) && File.Exists(Path.Combine(store, B)) && !File.Exists(Path.Combine(mods, B)),
+                check(refused && File.Exists(res.Merged.Path) && File.Exists(Path.Combine(store, Path.GetFileName(A))) && File.Exists(Path.Combine(store, Path.GetFileName(B))) && !File.Exists(Path.Combine(mods, B)),
                     "split: refused, naming the file, when a different file sits where an original goes; nothing moved");
                 File.Delete(Path.Combine(mods, A));
                 ModMerge.Split(docs, res.Merged);
@@ -956,7 +1175,7 @@ static class ModMergeTests
             var m1 = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "First", "Packages", false), null, default).Merged;
             var m2 = ModMerge.Run(ModMerge.Plan(docs, [m1, M(@"Packages\c.package")], "Second", "Packages", false), null, default).Merged;
             var store2 = Path.Combine(ModMerge.Folder(docs), "Second");
-            var cPath = Path.Combine(store2, @"Packages\c.package");
+            var cPath = Path.Combine(store2, "c.package");
             var cBytes = File.ReadAllBytes(cPath);
             File.WriteAllText(cPath, "tampered");
             var refused2 = false;
@@ -991,13 +1210,13 @@ static class ModMergeTests
 
             // a split that stopped halfway (the launcher closed with one original back): the next split finishes it
             var half = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "Half", "Packages", false), null, default).Merged;
-            File.Move(Path.Combine(ModMerge.Folder(docs), "Half", A), Path.Combine(mods, A));
+            File.Move(Path.Combine(ModMerge.Folder(docs), "Half", Path.GetFileName(A)), Path.Combine(mods, A));
             ModMerge.Split(docs, half);
             check(Same(before3, Snap(docs)) && NoStore(), "split: one that stopped halfway is finished by the next, every file identical " + Diff(before3, Snap(docs)));
 
             // an antivirus that puts a file of its own in the store and removes it, again and again, is no kept mod and keeps no folder
             var scanned = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "Scanned", "Packages", false), null, default).Merged;
-            var scan = Path.Combine(ModMerge.Folder(docs), "Scanned", "Packages", "A.PACKAGE.tmp");
+            var scan = Path.Combine(ModMerge.Folder(docs), "Scanned", "A.PACKAGE.tmp");
             FileStream Scan() => new(scan, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
             File.Move(scanned.Path, scanned.Path + ".aside");
             using (Scan()) check(ModMerge.Orphans(docs) is [{ Files.Count: 2 }], "merge: what an antivirus adds for a moment is not a kept mod");
@@ -1008,6 +1227,54 @@ static class ModMergeTests
             ModMerge.FailPoint = _ => { };
             scanning.Join();
             check(Same(before3, Snap(docs)) && NoStore(), "split: the folder goes whatever an antivirus does in it meanwhile " + Diff(before3, Snap(docs)));
+
+            // a merge kept the older way, each original under its place in Mods: taken out of and split as before
+            var nested = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B), M(@"Packages\d.package")], "Nested", "Packages", false), null, default).Merged;
+            var nestDir = Path.Combine(ModMerge.Folder(docs), "Nested");
+            var nj = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(nestDir, "merge.json")))!;
+            foreach (var o in nj["Originals"]!.AsArray())
+            {
+                var to = Path.Combine(nestDir, Path.GetRelativePath("Mods", (string)o!["Rel"]!));
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.Move(Path.Combine(nestDir, (string)o["Stored"]!), to);
+                o.AsObject().Remove("Stored");
+            }
+            File.WriteAllText(Path.Combine(nestDir, "merge.json"), nj.ToJsonString());
+            ModMerge.Recover(docs);
+            var nestOut = ModMerge.TakeOut(docs, nested, [Path.Combine("Mods", A)]);
+            check(nestOut.Remerged is { Mods: 2 } && Sha(Path.Combine(mods, A)) == before3[Path.Combine("Mods", A)] && File.Exists(Path.Combine(nestDir, B)),
+                "take out: a merge kept the older way gives its mod back, the others stay where they were kept");
+            ModMerge.Split(docs, nestOut.Remerged!.Merged);
+            check(Same(before3, Snap(docs)) && NoStore(), "split: a merge kept the older way still splits, every file identical " + Diff(before3, Snap(docs)));
+
+            // the originals kept right in the merge's folder; one name from two folders under a free name, each back to its own folder
+            var twinA = @"Overrides\a.package";
+            Pkg(Path.Combine(mods, twinA), Raw(11, 11, "A11"));
+            var beforeFlat = Snap(docs);
+            var flat = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B), M(twinA)], "Flat", "Packages", false), null, default).Merged;
+            var flatDir = Path.Combine(ModMerge.Folder(docs), "Flat");
+            check(Directory.GetFiles(flatDir).Select(Path.GetFileName).Order(StringComparer.Ordinal).SequenceEqual(["a (2).package", "a.package", "b.package", "merge.json"]) && Directory.GetDirectories(flatDir).Length == 0,
+                "merge: the originals are kept right in its folder, a second a.package as a (2)");
+            var flatOut = ModMerge.Edit(docs, flat, [Path.Combine("Mods", twinA)], [M(@"Packages\d.package")]);
+            check(flatOut.Remerged is { Mods: 3 } && Sha(Path.Combine(mods, twinA)) == beforeFlat[Path.Combine("Mods", twinA)] && File.Exists(Path.Combine(flatDir, "d.package")),
+                "edit: the one kept under a free name comes back to its own folder, an added mod is kept flat too");
+            ModMerge.Split(docs, flatOut.Remerged!.Merged);
+            check(Same(beforeFlat, Snap(docs)) && NoStore(), "split: every original kept flat goes back to its own folder, identical " + Diff(beforeFlat, Snap(docs)));
+            // a record whose kept name leaves its folder is no merge of the launcher's
+            var badKept = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(twinA)], "Bad kept", "Packages", false), null, default).Merged;
+            var badJson = Path.Combine(ModMerge.Folder(docs), "Bad kept", "merge.json");
+            var goodJson = File.ReadAllText(badJson);
+            File.WriteAllText(badJson, goodJson.Replace("\"Stored\": \"a.package\"", "\"Stored\": \"..\\a.package\""));
+            ModMerge.Recover(docs);
+            check(goodJson.Contains("\"Stored\": \"a.package\"") && !ModMerge.IsMerged(badKept), "merge: a record whose kept name points outside its folder is no merge");
+            File.WriteAllText(badJson, goodJson);
+            ModMerge.Recover(docs);
+            ModMerge.Split(docs, badKept);
+            var gone = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(twinA)], "Gone", "Packages", false), null, default).Merged;
+            File.Delete(gone.Path);
+            check(ModMerge.Orphans(docs) is [var flatLost] && ModMerge.PutBack(docs, flatLost) == 2 && Same(beforeFlat, Snap(docs)) && NoStore(),
+                "merge: originals kept flat of a merge that is gone go back to their own folders " + Diff(beforeFlat, Snap(docs)));
+            File.Delete(Path.Combine(mods, twinA));
 
             // a merge that is off: a mod taken out comes back off, the merge stays off where it is
             var offMerge = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B), M(@"Packages\d.package")], "Off", "Packages", false), null, default).Merged;
@@ -1022,23 +1289,23 @@ static class ModMergeTests
             // temporary name): the next read puts it right; a merged file the player removed keeps its originals kept
             var stopped = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "Stopped", "Packages", false), null, default).Merged;
             File.Move(stopped.Path, stopped.Path + ".tmp-" + Guid.NewGuid().ToString("N"));
-            File.Move(Path.Combine(ModMerge.Folder(docs), "Stopped", B), Path.Combine(mods, B));
+            File.Move(Path.Combine(ModMerge.Folder(docs), "Stopped", Path.GetFileName(B)), Path.Combine(mods, B));
             ModMerge.Recover(docs);
             check(Same(before3, Snap(docs)) && NoStore(), "merge: one stopped during the move is undone at the next read, every file identical " + Diff(before3, Snap(docs)));
             var removed = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "Removed", "Packages", false), null, default).Merged;
             File.Delete(removed.Path);
             ModMerge.Recover(docs);
-            check(File.Exists(Path.Combine(ModMerge.Folder(docs), "Removed", A)) && !File.Exists(Path.Combine(mods, A)), "merge: a merged file the player removed keeps its originals kept");
+            check(File.Exists(Path.Combine(ModMerge.Folder(docs), "Removed", Path.GetFileName(A))) && !File.Exists(Path.Combine(mods, A)), "merge: a merged file the player removed keeps its originals kept");
             // a merge an older launcher kept inside Mods: next to Mods at the next read, and it still splits
-            File.Move(Path.Combine(ModMerge.Folder(docs), "Removed", A), Path.Combine(mods, A));
-            File.Move(Path.Combine(ModMerge.Folder(docs), "Removed", B), Path.Combine(mods, B));
+            File.Move(Path.Combine(ModMerge.Folder(docs), "Removed", Path.GetFileName(A)), Path.Combine(mods, A));
+            File.Move(Path.Combine(ModMerge.Folder(docs), "Removed", Path.GetFileName(B)), Path.Combine(mods, B));
             Wipe(ModMerge.Folder(docs));
             ModMerge.Recover(docs);
             var older = ModMerge.Run(ModMerge.Plan(docs, [M(A), M(B)], "Older", "Packages", false), null, default).Merged;
             var inMods = Path.Combine(docs, "Mods", ModMerge.FolderName);
             Directory.Move(ModMerge.Folder(docs), inMods);
             ModMerge.Recover(docs);
-            check(!Directory.Exists(inMods) && File.Exists(Path.Combine(ModMerge.Folder(docs), "Older", A)) && ModMerge.IsMerged(older), "merge: originals an older launcher kept inside Mods move next to it");
+            check(!Directory.Exists(inMods) && File.Exists(Path.Combine(ModMerge.Folder(docs), "Older", Path.GetFileName(A))) && ModMerge.IsMerged(older), "merge: originals an older launcher kept inside Mods move next to it");
             ModMerge.Split(docs, older);
             check(Same(before3, Snap(docs)) && NoStore(), "merge: one moved out of Mods still splits, every file identical " + Diff(before3, Snap(docs)));
             // a write cut short before its record: an old .package.tmp-* no record names goes, one written now stays

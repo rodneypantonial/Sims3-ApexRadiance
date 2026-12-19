@@ -2,18 +2,17 @@ using System.Collections.ObjectModel;
 
 namespace ApexSetup;
 
-// One mod of the merge being made. It goes in when the player puts it in, or when it clashes with nothing and the player
-// does not leave it out; one that clashes and is not decided on stays out.
+// One mod of the merge being made. It goes in unless the player leaves it out; where it clashes with another, the one
+// higher in the order counts (the player picks which in the dialog's first step).
 public sealed class MergeChoice(ModFile mod)
 {
     public ModFile Mod { get; } = mod;
-    public bool? Pick { get; set; }                 // put in, left out, or not decided
+    public bool? Pick { get; set; }                 // put in, left out, or as it came (in)
     public MergeMeets? Meets { get; internal set; } // whom it clashes with; null: nobody
     public MergeShare? Share { get; internal set; } // how much of what clashes is its own, when it goes in
     public MergeReason? Why { get; internal set; }  // why it stays out although it would go in (too big for its part)
     public bool Scripts { get; internal set; }      // it goes in the separate package of the script mods
-    public bool Undecided => Meets is not null && Pick is null;
-    public bool In => Pick ?? Meets is null;
+    public bool In => Pick ?? true;
 }
 
 // the rows; thousands of them join in one change (one change each kept the window laying the list out)
@@ -48,10 +47,10 @@ public sealed class MergeChoices
 
     // The plans made with this order and these left out, taken in. False: they say something new (a mod that clashes now and
     // the player has not decided on), so what was planned is not what the rows say and it is planned again.
-    public bool Take(IReadOnlyList<MergePlan> plans, MergePlan? scripts, IReadOnlyList<string> order, IReadOnlyList<string> leaveOut)
+    public bool Take(IReadOnlyList<MergePlan> plans, IReadOnlyList<MergePlan> scripts, IReadOnlyList<string> order, IReadOnlyList<string> leaveOut)
     {
-        var all = scripts is null ? plans : [.. plans, scripts];
-        var skips = all.SelectMany(p => p.Skipped).Where(s => scripts is null || s.Reason.Key != ModMerge.ScriptReason).GroupBy(s => s.Mod.Rel, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<MergePlan> all = [.. plans, .. scripts];
+        var skips = all.SelectMany(p => p.Skipped).Where(s => scripts.Count == 0 || s.Reason.Key != ModMerge.ScriptReason).GroupBy(s => s.Mod.Rel, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
         var mods = all.SelectMany(p => p.Clashes).SelectMany(c => c.Mods).Concat(all.SelectMany(p => p.Inputs))
             .Concat(skips.Values.Where(s => s.Reason.Key is ModMerge.ClashReason or ModMerge.LeftOutReason).Select(s => s.Mod))
             .Concat(Rows.Select(r => r.Mod).Where(m => skips.TryGetValue(m.Rel, out var s) && s.Reason.Key != ModMerge.ScriptReason))
@@ -60,11 +59,11 @@ public sealed class MergeChoices
         for (var i = Rows.Count - 1; i >= 0; i--) if (!now.Contains(Rows[i].Mod.Rel)) Rows.RemoveAt(i);
         var had = Rows.Select(r => r.Mod.Rel).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var clash = all.SelectMany(p => p.Meets).DistinctBy(m => m.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(m => m.Key, m => m.Value, StringComparer.OrdinalIgnoreCase);
-        // (the ones that clash come in on top, where the player decides on them; the rest in the game's load order)
+        // (the ones that clash come in on top, together; the rest in the game's load order)
         var fresh = mods.Where(m => !had.Contains(m.Rel)).Select(m => _known.TryGetValue(m.Rel, out var k) ? k : _known[m.Rel] = new(m)).ToList();
         Rows.Join(fresh.Where(r => clash.ContainsKey(r.Mod.Rel)).ToList(), fresh.Where(r => !clash.ContainsKey(r.Mod.Rel)).ToList());
         var shares = all.SelectMany(p => p.Shares).DistinctBy(x => x.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.Value, StringComparer.OrdinalIgnoreCase);
-        var apart = (scripts is null ? [] : scripts.Clashes.SelectMany(c => c.Mods).Concat(scripts.Inputs).Concat(scripts.Skipped.Select(s => s.Mod))).Select(m => m.Rel).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var apart = scripts.SelectMany(p => p.Clashes.SelectMany(c => c.Mods).Concat(p.Inputs).Concat(p.Skipped.Select(s => s.Mod))).Select(m => m.Rel).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var r in Rows)
         {
             r.Meets = clash.GetValueOrDefault(r.Mod.Rel);
@@ -78,10 +77,10 @@ public sealed class MergeChoices
     }
 
     // why each mod that has no row stays out
-    public List<MergeSkip> Others(IReadOnlyList<MergePlan> plans, MergePlan? scripts)
+    public List<MergeSkip> Others(IReadOnlyList<MergePlan> plans, IReadOnlyList<MergePlan> scripts)
     {
         var shown = Rows.Select(r => r.Mod.Rel).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return plans.SelectMany(p => p.Skipped).Where(s => scripts is null || s.Reason.Key != ModMerge.ScriptReason).Concat(scripts?.Skipped ?? [])
+        return plans.SelectMany(p => p.Skipped).Where(s => scripts.Count == 0 || s.Reason.Key != ModMerge.ScriptReason).Concat(scripts.SelectMany(p => p.Skipped))
             .Where(s => !shown.Contains(s.Mod.Rel)).ToList();
     }
 }

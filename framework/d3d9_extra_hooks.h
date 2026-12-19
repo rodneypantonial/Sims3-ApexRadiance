@@ -19,17 +19,29 @@ using DepthReport = IDirect3DSurface9* (*)(IDirect3DSurface9* actual);
 
 bool EnsureInstalled(IDirect3DDevice9* device);
 bool IsInstalled();
+// True for a draw from the game's code while an input it set last (declaration, vertex buffer, indices) was no live object
+// and was refused: skip it. up: a DrawPrimitiveUP, which brings its own vertices and indices
+bool GameDrawSkipped(const void* caller, bool up = false);
 
 void SetClearObserver(ClearObserver fn);
 // Called before every Clear, separate from the observer slot (PostScene: a partial depth clear ends the scene)
 using BeforeClear = void (*)(IDirect3DDevice9* device, DWORD count, const D3DRECT* rects, DWORD flags);
 void SetBeforeClear(BeforeClear fn);
+// More listeners before every Clear (up to 4, kept for the process; Looks: was the back buffer cleared this frame)
+void AddClearListener(BeforeClear fn);
 void SetSetDepthStencilObserver(SetDepthStencilObserver fn);
 void SetStretchRectObserver(StretchRectObserver fn);
 // Separate from the diagnostic observer: run before the game's scene snapshot is copied.
 using BeforeStretchRect = void (*)(IDirect3DDevice9* device, IDirect3DSurface9* src, const RECT* srcRect,
                                   IDirect3DSurface9* dst, const RECT* dstRect, D3DTEXTUREFILTERTYPE filter);
 void SetBeforeStretchRect(BeforeStretchRect fn);
+// More listeners before every StretchRect and ColorFill (src null), up to 4, kept for the process (Looks: the back buffer
+// is read or written)
+void AddStretchRectListener(BeforeStretchRect fn);
+// StretchRect past the listeners and observers; reading the back buffer still resolves the High-precision scene into it
+// first (Looks: its copy of the picture under the look)
+HRESULT RawStretchRect(IDirect3DDevice9* device, IDirect3DSurface9* src, const RECT* srcRect, IDirect3DSurface9* dst,
+                       const RECT* dstRect, D3DTEXTUREFILTERTYPE filter);
 void SetDrawUPObserver(DrawUPObserver fn);
 // Called before every DrawPrimitiveUP / DrawIndexedPrimitiveUP, separate from the observer slot (Looks: a REST group's
 // shaders drawn with vertices in memory, as the game's interface draws)

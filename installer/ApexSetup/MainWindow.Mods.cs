@@ -68,6 +68,7 @@ public sealed partial class MainWindow
         if (_modsLoading) { _modsAgain = true; return; }
         _modsLoading = true;
         _modsAgain = false;
+        _added.Clear();
         ModsSummary.Text = T("Reading your mods…");
         var docs = Docs;
         // (only at the first read: no merge of this launcher runs yet, and a merge that fails later rolls itself back)
@@ -76,17 +77,20 @@ public sealed partial class MainWindow
         try
         {
             var since = ModViewPrefs.LastPlay;
-            var (mods, found, dirs, loaded, dups, kinds, gone) = await Task.Run(() =>
+            var (mods, found, dirs, loaded, dups, kinds, gone, stopped) = await Task.Run(() =>
             {
                 if (recover) ModMerge.Recover(docs); // (a merge stopped during the move: its originals back first)
                 var m = Mods.List(g, docs);
                 // every kind each package holds (read once per file; ModKinds never throws)
                 var k = m.Where(x => x.FileType == "package").ToDictionary(x => x.Path, x => ModKinds.Read(x.Path), StringComparer.OrdinalIgnoreCase);
-                return (m, ModChecks.Run(m, g, docs), ModLibrary.Folders(docs), ModLibrary.LoadedBy(docs), ModLibrary.Duplicates(m), k, ModMerge.Orphans(docs));
+                return (m, ModChecks.Run(m, g, docs), ModLibrary.Folders(docs), ModLibrary.LoadedBy(docs), ModLibrary.Duplicates(m), k, ModMerge.Orphans(docs), ModProfiles.Pending());
             });
             _mods = mods;
             _modFindings = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var f in found.Where(f => !IsIgnored(new(f.Finding, HealthArea.Mods, f.Files))))
+            // (a duplicate script mod the player ignored as the conflict scan's card in Health is ignored here too)
+            bool Ignored(ModFinding f) => IsIgnored(new(f.Finding, HealthArea.Mods, f.Files))
+                || DuplicateAssembly.Is(f.Finding.Text) && ConflictsNow(ignored: true).Any(c => c.Id.Split('|')[0] is "assembly" or "duplicate" && f.Files.Count(x => c.Files.Contains(x, StringComparer.OrdinalIgnoreCase)) >= 2);
+            foreach (var f in found.Where(f => !Ignored(f)))
                 foreach (var file in f.Files)
                     (_modFindings.TryGetValue(file, out var l) ? l : _modFindings[file] = []).Add(T(f.Finding.Text, f.Finding.Args));
             _modLooks = _modFindings.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -97,13 +101,14 @@ public sealed partial class MainWindow
             _modRows = mods.Select(m => new ModRow(m, _modFindings.TryGetValue(m.Path, out var l) ? l : [])
             {
                 IsNew = since is { } s && Added(m) > s,
-                Inside = m.FileType == "package" ? ModMerge.Info(docs, m)?.Originals.Count ?? 0 : 0,
+                InsideNames = m.FileType == "package" ? ModMerge.Info(docs, m)?.Originals.Select(o => o.Rel).ToList() ?? [] : [],
                 DuplicateOf = dups.TryGetValue(m.Path, out var d) ? Path.GetFileNameWithoutExtension(d) : null,
                 DetectedKinds = kinds.TryGetValue(m.Path, out var k) && k.Kinds.Any() ? k.Kinds.Select(x => x.ToString()).ToList()
                     : [m.FileType == "asi" ? "Asi" : m.Kind.ToString()],
             }).ToList();
             foreach (var r in _modRows) ApplyKinds(r);
             _modsLoaded = true;
+            OfferResume(stopped);
             OfferPutBack(gone);
             Safe(LoadModPicturesAsync(_modRows));
             Safe(LoadMergeUpdatesAsync(LoadDefaultsAsync(g, _modRows), _modRows));
@@ -138,11 +143,13 @@ public sealed partial class MainWindow
     }
 
     // when a mod arrived: the later of its creation (a copy) and last change (an update)
-    static DateTime Added(ModFile m)
+    // (read once per file and list read: the sort, the age filter and its counts ask for every mod again)
+    static DateTime Added(ModFile m) => _added.GetOrAdd(m.Path, p =>
     {
-        try { var fi = new FileInfo(m.Path); return fi.CreationTime > fi.LastWriteTime ? fi.CreationTime : fi.LastWriteTime; }
+        try { var fi = new FileInfo(p); return fi.CreationTime > fi.LastWriteTime ? fi.CreationTime : fi.LastWriteTime; }
         catch (IOException) { return DateTime.MinValue; }
-    }
+    });
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _added = new(StringComparer.OrdinalIgnoreCase);
 
     // the player's own picture first, else the one inside the package; one at a time, behind the list
     // (a newer list read stops an older loader: every install, merge or removal reads the list again)
@@ -314,6 +321,7 @@ public sealed partial class MainWindow
             || ModNotes.TagsOf(m.Rel).Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase))
             || (CreatorOf(m)?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
             || r.Kinds.Any(k => KindLabel(k).Contains(q, StringComparison.OrdinalIgnoreCase))
+            || r.InsideNames.Any(n => n.Contains(q, StringComparison.OrdinalIgnoreCase))
             || _contentNames.TryGetValue(m.Path, out var c) && c.Any(n => n.Contains(q, StringComparison.OrdinalIgnoreCase))))
             return false;
         if (_fFiles.Count > 0 && !_fFiles.Contains(m.FileType)) return false;
@@ -555,6 +563,7 @@ public sealed partial class MainWindow
         if (key == NewTag) { DispatcherQueue.TryEnqueue(() => { SelectPlace(); Safe(NewTagAsync(null)); }); return; }
         if (key == _modPlace) return; // (the side pane filled again, folded or searched, picks the same place: "Show in Mods" and the selection stay)
         (_modPlace, _fOnly) = (key, null);
+        ClearModSearch();
         ModList.SelectedItems.Clear();
         ModGrid.SelectedItems.Clear();
         SaveViewPrefs();
@@ -570,7 +579,7 @@ public sealed partial class MainWindow
         void Add(string key, string label, string icon)
         {
             var i = new ToggleMenuFlyoutItem { Text = label, IsChecked = key == _modPlace, Icon = MenuIcon(icon) };
-            i.Click += (_, _) => { (_modPlace, _fOnly) = (key, null); SaveViewPrefs(); _folderSig = ""; FillMods(); };
+            i.Click += (_, _) => { (_modPlace, _fOnly) = (key, null); ClearModSearch(); SaveViewPrefs(); _folderSig = ""; FillMods(); };
             menu.Items.Add(i);
         }
         foreach (var (k, l, i) in new[] { (AllMods, T("All mods"), "layers"), (AsiMods, T("Game plugins (ASI)"), "plug"), (NewMods, T("New since last play"), "sparkles"), (DefaultMods, T("Default replacements"), "replace"), (LookMods, T("Needs a look"), "triangle-alert"),
@@ -675,6 +684,102 @@ public sealed partial class MainWindow
         await ModsChange(() => { ModLibrary.DeleteFolder(Docs, dir); _modPlace = Path.GetDirectoryName(dir) is { Length: > 0 } up ? up : AllMods; }, T("Folder deleted"));
     }
 
+    // ---------- changes made outside the launcher ----------
+
+    // The game's Documents folder is watched, and the Gallery's folders kept elsewhere. A change made while the launcher's
+    // window is not in front (in Explorer, a download, the game saving or taking a picture) shows on its screen a moment
+    // later, or when that screen is opened. The launcher's own changes show themselves.
+    // shortcut: a change made while the window is in front (a download finishing behind it) waits for the next visit or change.
+    readonly List<FileSystemWatcher> _docsWatch = [];
+    string _docsWatched = "";
+    List<string> _galDirs = [];
+    readonly HashSet<int> _outside = []; // (the screens a change touched; lock: the watchers' threads)
+    volatile bool _windowFront = true;
+    DispatcherTimer? _outsideSettle;
+
+    void WatchDocs()
+    {
+        var docs = _game is null ? "" : Docs;
+        List<string> gal = [], dirs = [];
+        try
+        {
+            gal = docs.Length == 0 ? [] : Gallery.PictureFolders(docs).Concat(Gallery.VideoFolders(docs)).Select(d => Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar)).ToList();
+            dirs = docs.Length == 0 ? [] : gal.Prepend(Path.GetFullPath(docs).TrimEnd(Path.DirectorySeparatorChar)).Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        catch (Exception e) { App.Log(e); }
+        if (string.Join('|', dirs).Equals(_docsWatched, StringComparison.OrdinalIgnoreCase)) return;
+        _docsWatched = string.Join('|', dirs);
+        _galDirs = gal;
+        foreach (var w in _docsWatch) w.Dispose();
+        _docsWatch.Clear();
+        foreach (var dir in dirs)
+            try
+            {
+                var w = new FileSystemWatcher(dir) { IncludeSubdirectories = dir == dirs[0], NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size, InternalBufferSize = 64 * 1024 };
+                var root = dirs[0];
+                w.Created += (_, e) => Seen(ScreenOf(root, e.FullPath));
+                w.Deleted += (_, e) => Seen(ScreenOf(root, e.FullPath));
+                w.Changed += (_, e) => Seen(ScreenOf(root, e.FullPath));
+                w.Renamed += (_, e) => { Seen(ScreenOf(root, e.OldFullPath)); Seen(ScreenOf(root, e.FullPath)); };
+                w.Error += (_, _) => { foreach (var s in new[] { ModsScreen, SavesScreen, GalleryScreen, WorldsScreen }) Seen(s); }; // (too many changes at once, a game save or load: all read again once the window is back)
+                w.EnableRaisingEvents = true;
+                _docsWatch.Add(w);
+            }
+            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { App.Log(e); }
+    }
+
+    // the screen that shows what is at this path, or -1
+    int ScreenOf(string docs, string path)
+    {
+        var dir = Path.GetDirectoryName(path) ?? "";
+        if (_galDirs.Any(g => g.Equals(dir, StringComparison.OrdinalIgnoreCase))) return GalleryScreen;
+        if (!path.StartsWith(docs + "\\", StringComparison.OrdinalIgnoreCase)) return -1;
+        var top = path[(docs.Length + 1)..].Split(Path.DirectorySeparatorChar)[0];
+        return top.ToLowerInvariant() switch { "mods" => ModsScreen, "saves" => SavesScreen, "installedworlds" => WorldsScreen, _ => -1 };
+    }
+
+    void Seen(int screen)
+    {
+        if (screen < 0 || _windowFront) return;
+        lock (_outside) _outside.Add(screen);
+        // (shown once the changes settle: a save or a copy is many files)
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_outsideSettle is null)
+            {
+                _outsideSettle = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                _outsideSettle.Tick += (_, _) => { _outsideSettle.Stop(); OutsideCheck(); };
+            }
+            _outsideSettle.Stop();
+            _outsideSettle.Start();
+        });
+    }
+
+    void OnWindowActivated(object sender, WindowActivatedEventArgs e)
+    {
+        _windowFront = e.WindowActivationState != WindowActivationState.Deactivated;
+        if (_windowFront) { WatchDocs(); OutsideCheck(); }
+    }
+
+    // the screen in view read again when a change outside touched it (not while the launcher applies changes: it stays
+    // marked until the next look). A read under way reads again once it ends.
+    void OutsideCheck()
+    {
+        if (_busy || !AppWindow.IsVisible) return; // (hidden while playing: read when the window comes back)
+        lock (_outside) if (!_outside.Remove(_step)) return;
+        switch (_step)
+        {
+            case ModsScreen: Safe(ModsAgain()); break;
+            case SavesScreen: FillSaves(); break;
+            case WorldsScreen: BuildWorlds(); break;
+            // (laid again only for a picture come or gone: the board keeps its place otherwise)
+            case GalleryScreen:
+                if (_behind || _game is null || _gal is null) break;
+                if (!Gallery.List(Docs).Select(p => p.Path).SequenceEqual(_galPics.Select(p => p.Path), StringComparer.OrdinalIgnoreCase)) BuildGallery();
+                break;
+        }
+    }
+
     // a change to the folders or files: done, said on the bar (with Undo when it can be undone), the list read again
     async Task ModsChange(Action work, string done, Action? undo = null)
     {
@@ -771,6 +876,7 @@ public sealed partial class MainWindow
             if (moved is null) { App.Log(e!); error ??= ErrorText(e!); continue; }
             if (!ReferenceEquals(moved, r.File)) { Replace(r, moved); back.Add((r, from)); }
         }
+        if (back.Count > 0) App.Event("Mods", $"moved to {Path.Combine("Mods", dir)}:{string.Join(", ", back.Select(b => Path.GetFileName(b.Row.File.Path) + " from " + Path.Combine("Mods", b.Dir)))}");
         var where = Path.GetFileName(dir) is { Length: > 0 } f ? f : "Mods";
         void Undo()
         {
@@ -796,28 +902,11 @@ public sealed partial class MainWindow
         r.Update(moved);
     }
 
-    ModFile? ToggleMod(ModRow row, bool on)
-    {
-        if (ModsBusy()) return null;
-        try
-        {
-            var path = Mods.SetEnabled(row.File, on, Docs);
-            var moved = row.File with { Path = path, Enabled = on };
-            var i = _mods.IndexOf(row.File);
-            if (i >= 0) _mods[i] = moved;
-            if (_modFindings.Remove(row.File.Path, out var f)) _modFindings[moved.Path] = f;
-            DispatcherQueue.TryEnqueue(() => { _folderSig = ""; FillMods(); });
-            return moved;
-        }
-        catch (Exception e)
-        {
-            App.Log(e);
-            SetInfo(ModsInfo, InfoBarSeverity.Error, T("The mod was not moved"), ErrorText(e));
-            return null;
-        }
-    }
+    // (the row switch moves its file off the UI thread too: a held file or Backups on another drive takes seconds)
+    Task ToggleMod(ModRow row, bool on) => SetModsAsync([row], on);
 
-    async void SetMods(List<ModRow> rows, bool on, bool undo = false)
+    async void SetMods(List<ModRow> rows, bool on, bool undo = false) => await SetModsAsync(rows, on, undo);
+    async Task SetModsAsync(List<ModRow> rows, bool on, bool undo = false)
     {
         if (ModsBusy()) return;
         var todo = rows.Where(r => !r.File.Locked && r.File.Enabled != on).ToList();
@@ -828,11 +917,13 @@ public sealed partial class MainWindow
         var done = await ModWork(() =>
         {
             var list = new List<(ModRow Row, string? Path, Exception? Error)>();
+            var loaded = on ? ModMerge.LoadedPackages(docs) : null; // (never a second copy of a mod the game loads from another folder)
             foreach (var r in todo)
-                try { list.Add((r, Mods.SetEnabled(r.File, on, docs), null)); }
-                catch (Exception e) { list.Add((r, null, e)); if (e is SetupException or InvalidOperationException) break; } // (game running, dry run: so would every other)
+                try { var to = Mods.SetEnabled(r.File, on, docs, loaded); Mods.Said(on ? "on" : "off", docs, r.File.Path, to); list.Add((r, to, null)); } // (logged here: a line per mod is a file write)
+                catch (Exception e) { list.Add((r, null, e)); if (e is SetupException { Key: Engine.CloseGameText } or InvalidOperationException and not SetupException) break; } // (game running, dry run: so would every other; another copy on stops only that mod)
             return list;
         });
+        if (_modsLoading) _modsAgain = true; // (a reading of the mods under way saw the files where they were)
         var at = _mods.Select((m, i) => (m.Path, i)).ToDictionary(x => x.Path, x => x.i, StringComparer.OrdinalIgnoreCase);
         var changed = new List<ModRow>();
         Exception? error = null;
@@ -848,7 +939,7 @@ public sealed partial class MainWindow
         _folderSig = "";
         if (undo) Safe(ModsAgain()); else FillMods(); // (an undo's rows may be old ones: the list may have been read again since)
         // (some moved, some not: the ones that moved can still be undone)
-        if (error is not null && changed.Count == 0) SetInfo(ModsInfo, InfoBarSeverity.Error, T("Some mods were not moved"), ErrorText(error));
+        if (error is not null && changed.Count == 0) SetInfo(ModsInfo, InfoBarSeverity.Error, todo.Count == 1 ? T("The mod was not moved") : T("Some mods were not moved"), ErrorText(error));
         else if (error is not null) ModsResult(on ? T("{0} of {1} mods turned on", changed.Count, todo.Count) : T("{0} of {1} mods turned off", changed.Count, todo.Count), () => SetMods(changed, !on, true), ErrorText(error), InfoBarSeverity.Warning);
         else if (changed.Count > 1) ModsResult(on ? T("{0} mods turned on", changed.Count) : T("{0} mods turned off", changed.Count), () => SetMods(changed, !on, true));
     }
@@ -886,6 +977,7 @@ public sealed partial class MainWindow
     Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchTimer;
     void OnModSearch(object sender, TextChangedEventArgs e)
     {
+        if (_searchCleared && ModSearch.Text.Length == 0) { _searchCleared = false; return; } // (the place's own fill shows it)
         if (!_modsLoaded || _fillingMods) return;
         if (_searchTimer is null)
         {
@@ -896,6 +988,15 @@ public sealed partial class MainWindow
         }
         _searchTimer.Stop();
         _searchTimer.Start();
+    }
+
+    // another place opens unsearched, as a folder does in Explorer (the filters stay: they are chips the player sees)
+    bool _searchCleared;
+    void ClearModSearch()
+    {
+        if (ModSearch.Text.Length == 0) return;
+        _searchCleared = true;
+        ModSearch.Text = "";
     }
 
     // Backspace in an empty search takes away the last filter chip
@@ -1643,7 +1744,56 @@ public sealed partial class MainWindow
         flyout.ShowAt(anchor);
     }
 
+    string? _detailsShown; // (the mod, tab and mod inside last shown: another one opens at the top)
+    bool _paneKeys;
+
     void FillModDetails()
+    {
+        if (!_paneKeys)
+        {
+            _paneKeys = true;
+            // Esc in the pane: from a mod inside back to its merge, else the pane closes (a box keeps Esc for itself)
+            ModDetailsPane.KeyDown += (_, e) =>
+            {
+                if (e.Key != Windows.System.VirtualKey.Escape || e.Handled || e.OriginalSource is TextBox) return;
+                e.Handled = true;
+                if (_mergeInner is not null) CloseInner();
+                else { CloseModDetails(); if (ModDetailsPane.Visibility == Visibility.Collapsed) (_modsGrid ? (Control)ModGrid : ModList).Focus(FocusState.Keyboard); } // (changes not saved: it asks, the pane stays)
+            };
+        }
+        // the keyboard stays where it was: on the control of the same name once the pane is made again
+        var had = Content?.XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+        // ("": a tab, whose place the chosen tab takes)
+        var focusName = had is not { FocusState: FocusState.Keyboard } || !IsInside(had, ModDetailsPane) ? null
+            : had is SelectorBarItem ? "" : had.Tag is string { Length: > 6 } keep && keep.StartsWith("focus:") ? keep : Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(had) is { Length: > 0 } n ? n : (had as ContentControl)?.Content as string;
+        FillModDetailsNow();
+        var shown = $"{(DraftRow() ?? Picked().FirstOrDefault())?.File.Rel}|{_detailsTab}|{_mergeInner}";
+        if (shown != _detailsShown) { _detailsShown = shown; ModDetailsScroll.ChangeView(null, 0, null, true); }
+        if (focusName is not null)
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                ((focusName.Length == 0 ? null : FindNamed(ModDetailsPane, focusName)) ?? FindNamed(ModDetailsHead, null))?.Focus(FocusState.Keyboard));
+    }
+
+    static bool IsInside(DependencyObject? e, DependencyObject root)
+    {
+        for (; e is not null; e = VisualTreeHelper.GetParent(e)) if (ReferenceEquals(e, root)) return true;
+        return false;
+    }
+
+    // the control with that name (null: the tab that is chosen)
+    static Control? FindNamed(DependencyObject d, string? name)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++)
+        {
+            var k = VisualTreeHelper.GetChild(d, i);
+            if (k is Control { IsEnabled: true, Visibility: Visibility.Visible } c && (name is null ? c is SelectorBarItem { IsSelected: true }
+                : name == Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(c) || c.Tag as string == name || c is ContentControl { Content: string s } && s == name)) return c;
+            if (FindNamed(k, name) is { } found) return found;
+        }
+        return null;
+    }
+
+    void FillModDetailsNow()
     {
         var host = ModDetails;
         host.Children.Clear();
@@ -1651,7 +1801,7 @@ public sealed partial class MainWindow
         ModDetailsFoot.Children.Clear();
         ModDetailsFoot.ColumnDefinitions.Clear();
         ModDetailsFoot.Visibility = Visibility.Collapsed;
-        _mergePaint = null;
+        (_mergePaint, _mergeShowRow) = (null, null);
         var picked = DraftRow() is { } open ? [open] : Picked(); // (a merge with changes not saved stays open whatever the list shows)
         // (nothing chosen: no pane, the list has the whole width)
         var opens = ModDetailsPane.Visibility == Visibility.Collapsed;
@@ -1733,13 +1883,21 @@ public sealed partial class MainWindow
     void RenameMod(ModRow r, string name)
     {
         if (ModsBusy()) return;
-        var old = r.Name;
+        var (old, oldRel) = (r.Name, r.File.Rel);
         try
         {
             Replace(r, ModLibrary.Rename(r.File, name));
+            if (_detailsFor == oldRel) _detailsFor = r.File.Rel; // (the details stay on the tab they were on)
+            // (this merge's drafted name, given by F2 instead: nothing left to save)
+            if (_draft is { } d && d.Name == r.Name && ModMerge.Info(r.File)?.Dir.Equals(d.Dir, StringComparison.OrdinalIgnoreCase) == true) d.Name = null;
             ModsResult(T("Renamed to {0}", r.Name), () =>
             {
-                try { Replace(r, ModLibrary.Rename(r.File, old)); }
+                try
+                {
+                    var was = r.File.Rel;
+                    Replace(r, ModLibrary.Rename(r.File, old));
+                    if (_detailsFor == was) _detailsFor = r.File.Rel;
+                }
                 catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("Nothing was changed"), ErrorText(e)); }
                 Safe(ModsAgain()); // (the list may have been read again since: its rows are new ones)
             });
@@ -1750,6 +1908,7 @@ public sealed partial class MainWindow
 
     async void RemoveMods(List<ModRow> rows)
     {
+        if (ModsBusy()) return;
         rows = rows.Where(Mine).ToList();
         if (rows.Count == 0) return;
         var merged = rows.Where(r => ModMerge.IsMerged(r.File)).ToList();
@@ -1776,10 +1935,18 @@ public sealed partial class MainWindow
         var docs = Docs;
         await ModsWork(() =>
         {
+            // (one that can't go, held by another program, does not stop the rest; its error is told after)
+            Exception? first = null;
             foreach (var r in rows)
-                if (!merged.Contains(r)) ModLibrary.Remove(r.File);
-                else if (back) ModMerge.Split(docs, r.File);
-                else ModMerge.RemoveAll(docs, r.File);
+                try
+                {
+                    if (!merged.Contains(r)) ModLibrary.Remove(r.File);
+                    else if (back) ModMerge.Split(docs, r.File);
+                    else ModMerge.RemoveAll(docs, r.File);
+                    App.Event("Mods", $"to the Recycle Bin: {r.File.Rel}{(merged.Contains(r) ? back ? ", its mods back as separate mods" : ", with the mods inside it" : "")}");
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or SetupException) { App.Log(e); first ??= e; }
+            if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
         }, rows.Count == 1 ? T("Mod moved to the Recycle Bin") : T("{0} mods moved to the Recycle Bin", rows.Count));
     }
 
@@ -1799,7 +1966,7 @@ public sealed partial class MainWindow
         var panel = new StackPanel { Spacing = 8 };
         var all = d.Objects.Concat(d.CasParts).ToList();
         // (a mod of textures only has no items to show: one line says what it changes)
-        if (all.Count == 0) { panel.Children.Add(Muted(ReplacesSummary(d))); return panel; }
+        if (all.Count == 0) { panel.Children.Add(EmptyPlace("replace", ReplacesSummary(d))); return panel; }
         var head = new Grid();
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });

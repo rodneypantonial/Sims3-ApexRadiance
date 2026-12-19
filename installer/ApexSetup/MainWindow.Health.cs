@@ -68,6 +68,7 @@ public sealed partial class MainWindow
         host.Children.Add(body);
         if (home) HealthHome(body);
         else if (_healthPage == HistoryPage) HealthHistory(body);
+        else if (_healthPage == ReportsPage) HealthReports(body);
         else HealthAreaPage(body, Enum.Parse<HealthArea>(_healthPage));
     }
 
@@ -145,6 +146,7 @@ public sealed partial class MainWindow
         top.Children.Add(actions);
         top.Children.Add(Center(_checked == default ? T("Checking…") : T("Last checked {0}", _checked.ToString("t", LangCulture())), 12, Res("ApexMutedBrush")));
         body.Children.Add(top);
+        body.Children.Add(ReportHealthCard()); // (where a problem is reported, and how the reports are going)
 
         if (NoteStrip() is { } note) body.Children.Add(note);
 
@@ -209,26 +211,33 @@ public sealed partial class MainWindow
         if (bad > 0 || unread || gone > 0) how.Children.Add(new TextBlock { Text = state, FontSize = 13, Foreground = Res(brush), VerticalAlignment = VerticalAlignment.Center });
         var go = Lucide.Icon("chevron-right", 14, Res("ApexMutedBrush"));
         foreach (var (e, i) in new (FrameworkElement, int)[] { (icon, 0), (name, 1), (how, 2), (go, 3) }) { Grid.SetColumn(e, i); e.VerticalAlignment = VerticalAlignment.Center; g.Children.Add(e); }
-        var b = new Button { Content = g, Padding = new Thickness(0), CornerRadius = new CornerRadius(Design.Radius.Card), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch, Background = new SolidColorBrush(Tone("Card", 0xE6)), BorderBrush = new SolidColorBrush(Pick(0x12FFFFFF, 0x14000000)) };
-        // (its own hover, as every row: the template's would flash the theme's lighter fill first)
-        b.Resources["ButtonBackgroundPointerOver"] = Res("ApexHoverBrush");
-        b.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Tone("Strip"));
-        b.Resources["ButtonBorderBrushPointerOver"] = new SolidColorBrush(Pick(0x24FFFFFF, 0x24000000));
+        var b = TileButton(g);
         b.Click += (_, _) => HealthGo(area.ToString());
         AutomationProperties.SetName(b, AreaName(area) + ", " + state);
         AutomationProperties.SetAutomationId(b, "Health" + area);
         return b;
     }
 
+    // a row of Health that opens something as a whole: the areas' tiles, Report a problem
+    Button TileButton(UIElement content)
+    {
+        var b = new Button { Content = content, Padding = new Thickness(0), CornerRadius = new CornerRadius(Design.Radius.Card), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, Background = new SolidColorBrush(Tone("Card", 0xE6)), BorderBrush = new SolidColorBrush(Pick(0x12FFFFFF, 0x14000000)) };
+        // (its own hover, as every row: the template's would flash the theme's lighter fill first)
+        b.Resources["ButtonBackgroundPointerOver"] = Res("ApexHoverBrush");
+        b.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Tone("Strip"));
+        b.Resources["ButtonBorderBrushPointerOver"] = new SolidColorBrush(Pick(0x24FFFFFF, 0x24000000));
+        return b;
+    }
+
     // ---------- the pages ----------
 
-    void HealthHead(StackPanel body, string title, string sub)
+    void HealthHead(StackPanel body, string title, string sub, FrameworkElement? act = null)
     {
         var back = BackButtonTo(T("Health"), () => HealthGo(""), "HealthBack");
         var head = new StackPanel { Spacing = 4 };
         head.Children.Add(back);
-        head.Children.Add(PageHead(title, sub.Length > 0 ? char.ToUpper(sub[0], LangCulture()) + sub[1..] : null));
+        head.Children.Add(PageHead(title, sub.Length > 0 ? char.ToUpper(sub[0], LangCulture()) + sub[1..] : null, act));
         body.Children.Add(head);
         if (NoteStrip() is not { } strip) return;
         strip.Margin = new Thickness(0, -14, 0, -14);
@@ -313,7 +322,7 @@ public sealed partial class MainWindow
 
     void IgnoreDone(bool on, bool note, Action undo)
     {
-        HealthBadge.Visibility = _healthState != HealthState.Ready ? Visibility.Visible : Visibility.Collapsed;
+        HealthBadgeNow();
         _healthNote = !note ? null : on ? (T("Ignored. It won't appear again."), T("Undo"), undo) : (T("Showing again"), null, null);
         BuildHealth();
     }
@@ -359,7 +368,23 @@ public sealed partial class MainWindow
         var strip = new Design.Segmented([.. tabs.Select(t => ((string?)null, $"{t.Name}  {t.Count.ToString(LangCulture())}"))], _conflictTab,
             at => { (_conflictTab, _conflictOpen, _healthNote) = (at, "", null); DispatcherQueue.TryEnqueue(BuildHealth); }); // (later: the build removes it)
         strip.Margin = new Thickness(0, 0, 0, 4);
-        page.Children.Add(strip);
+        // (after a change the last result stays in view until the new one is in: a bar beside the tabs says so, nothing
+        // under it moves, and the cards' buttons wait)
+        var head = new Grid { ColumnSpacing = Design.Space.X4 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition());
+        head.Children.Add(strip);
+        if (_healthChecking && _conflicts?.Found.Count > 0)
+        {
+            var busy = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Design.Space.X3, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = strip.Margin };
+            busy.Children.Add(Muted(T("Checking your mods…")));
+            var bar = new ProgressBar { IsIndeterminate = true, Width = 160, VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(bar, T("Checking your mods…"));
+            busy.Children.Add(bar);
+            Grid.SetColumn(busy, 1);
+            head.Children.Add(busy);
+        }
+        page.Children.Add(head);
         body.Children.Add(page);
         if (_conflicts?.Last is null && _conflicts?.Found.Count is null or 0 && _healthChecking)
         {
@@ -453,12 +478,17 @@ public sealed partial class MainWindow
     {
         var rows = new StackPanel();
         var files = c.Names.Zip(c.Files, (n, f) => (Party: n, File: _mods.FirstOrDefault(m => m.Enabled && m.Path.Equals(f, StringComparison.OrdinalIgnoreCase)))).ToList();
-        var dates = files.Select(f => f.File is { } m && File.Exists(m.Path) ? File.GetLastWriteTime(m.Path) : (DateTime?)null).ToList();
-        var newest = dates.Max();
+        // (a merge's date is the day it was made, not its mods': it is never judged the newest, and turning it off turns off
+        // every mod in it, so it has no Turn off here)
+        var merged = files.Select(f => f.File is { } m && ModMerge.IsMerged(m)).ToList();
+        var dates = files.Select((f, i) => !merged[i] && f.File is { } m && File.Exists(m.Path) ? File.GetLastWriteTime(m.Path) : (DateTime?)null).ToList();
+        var newest = dates.Count(d => d is not null) > 1 ? dates.Max() : null;
         for (int i = 0; i < files.Count; i++)
         {
             var (party, file) = files[i];
             var info = c.InUse is { } w ? (w == c.Labels[i] ? T("In use") : c.Alike.Contains(c.Labels[i]) ? T("Same as the one in use") : c.Dead.Contains(c.Labels[i]) ? T(c.Level == ConflictLevel.Look ? "Likely does nothing" : "Does nothing") : T("Replaced by the other"))
+                : c.Dead.Length > 0 ? (c.Dead.Contains(c.Labels[i]) ? T("Does nothing") : T("Keep this one"))
+                : merged[i] ? T("Merged")
                 : c.Title == "Two versions of the same mod" && dates[i] is { } d ? (d == newest ? T("Newest, from {0}", Day(d)) : T("From {0}", Day(d))) : "";
             var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(14, 8, 8, 8), MinHeight = 48, BorderBrush = Res("ApexHairlineBrush"), BorderThickness = new Thickness(0, i == 0 ? 0 : 1, 0, 0) };
             g.ColumnDefinitions.Add(new ColumnDefinition());
@@ -467,21 +497,35 @@ public sealed partial class MainWindow
             var words = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
             words.Children.Add(new TextBlock { Text = party, FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
             if (info.Length > 0) words.Children.Add(new TextBlock { Text = info, FontSize = 12, Foreground = Res("ApexMutedBrush") });
+            // (a merge: the mods in it the conflict is about, read off the window's thread from the kept originals)
+            if (merged[i] && file is not null && ModMerge.Info(file) is { } rec)
+            {
+                var inside = new TextBlock { FontSize = 12, Foreground = Res("ApexMutedBrush"), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+                words.Children.Add(inside);
+                var otherFiles = c.Files.Where((_, n) => n != i).ToList();
+                _ = Task.Run(() => ModMerge.Holding(rec, otherFiles)).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully || t.Result is not { Count: > 0 } held) return;
+                    inside.Text = T("In this merge: {0}", held.Count <= 4 ? string.Join(", ", held) : string.Join(", ", held.Take(3)) + " " + T("and {0} more", held.Count - 3));
+                    inside.Visibility = Visibility.Visible;
+                }, TaskScheduler.FromCurrentSynchronizationContext());
+            }
             g.Children.Add(words);
             var others = files.Where((_, n) => n != i).Select(f => f.File).OfType<ModFile>().ToList();
             if (c.CanOrder && file is not null && others.Count == files.Count - 1 && ModPriority.Moves(Docs, file, others) is { Count: > 0 } moves)
             {
                 var up = Button(T("Give priority"), async () => await GivePriority(c, party, moves));
-                (up.Background, up.BorderThickness, up.VerticalAlignment, up.IsEnabled) = (Res("ApexClearBrush"), new Thickness(0), VerticalAlignment.Center, !_running && !_busy);
+                (up.Background, up.BorderThickness, up.VerticalAlignment, up.IsEnabled) = (Res("ApexClearBrush"), new Thickness(0), VerticalAlignment.Center, CanMoveMods);
                 AutomationProperties.SetName(up, T("Give priority") + ", " + party);
                 ToolTipService.SetToolTip(up, string.Join("\n", moves.Select(x => T("Moves {0} to {1}", Path.GetFileNameWithoutExtension(x.Mod.Name), "Mods\\" + x.Folder))));
                 Grid.SetColumn(up, 1);
                 g.Children.Add(up);
             }
-            if (file is { Locked: false, FileType: "package" } m)
+            // (a copy inside another: only that one has Turn off, the other holds more)
+            if (file is { Locked: false, FileType: "package" } m && !merged[i] && (c.InUse is not null || c.Dead.Length == 0 || c.Dead.Contains(c.Labels[i])))
             {
                 var off = Button(T("Turn off"), async () => await TurnOffMod(m));
-                (off.Background, off.BorderThickness, off.VerticalAlignment, off.IsEnabled) = (Res("ApexClearBrush"), new Thickness(0), VerticalAlignment.Center, !_running && !_busy);
+                (off.Background, off.BorderThickness, off.VerticalAlignment, off.IsEnabled) = (Res("ApexClearBrush"), new Thickness(0), VerticalAlignment.Center, CanMoveMods);
                 AutomationProperties.SetName(off, T("Turn off {0}", party));
                 Grid.SetColumn(off, 2);
                 g.Children.Add(off);
@@ -497,6 +541,7 @@ public sealed partial class MainWindow
         if (on) { if (!_settings.IgnoredConflicts.Contains(c.Id)) _settings.IgnoredConflicts.Add(c.Id); }
         else _settings.IgnoredConflicts.Remove(c.Id);
         _settings.Save();
+        _modsLoaded = false; // (the Mods screen hides a duplicate script mod's mark with its ignored conflict)
         // (what Health counts follows at once; the next check finds the same)
         var same = (_conflicts?.Found ?? [c]).Where(x => x.Id == c.Id && x.Finding is not null).ToList();
         if (same.Count > 0)
@@ -510,8 +555,12 @@ public sealed partial class MainWindow
 
     // one mod of a conflict first: its file (or the others') moves to the folder that comes first (or after). The next
     // check no longer finds a conflict there.
+    // (the conflicts on screen are from before the last change until the check after it ends: their files may have moved)
+    bool CanMoveMods => !_running && !_busy && !_healthChecking;
+
     async Task GivePriority(ModConflict c, string party, List<(ModFile Mod, string Folder)> moves)
     {
+        if (!CanMoveMods) return; // (a second click before the page is built again)
         var docs = Docs;
         void Again() { _conflictOpen = ""; _modsLoaded = false; RefreshGame(); BuildHealth(); }
         try
@@ -530,14 +579,16 @@ public sealed partial class MainWindow
 
     async Task TurnOffMod(ModFile m)
     {
+        if (!CanMoveMods) return;
         var docs = Docs;
         try
         {
             var path = await ModWork(() => Mods.SetEnabled(m, false, docs));
+            Mods.Said("off", docs, m.Path, path);
             var off = m with { Path = path, Enabled = false };
             _healthNote = (T("{0} is off. Nothing was deleted.", Path.GetFileNameWithoutExtension(m.Name)), T("Undo"), async () =>
             {
-                try { await ModWork(() => Mods.SetEnabled(off, true, docs)); _healthNote = null; }
+                try { Mods.Said("on", docs, path, await ModWork(() => Mods.SetEnabled(off, true, docs, ModMerge.LoadedPackages(docs)))); _healthNote = null; }
                 catch (Exception e) { App.Log(e); await Message(T("The mod was not moved"), ErrorText(e)); }
                 _modsLoaded = false;
                 RefreshGame();

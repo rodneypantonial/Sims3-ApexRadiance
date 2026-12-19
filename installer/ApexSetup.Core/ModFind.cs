@@ -321,6 +321,19 @@ public static class ModFind
         }
     }
 
+    // every resource the game's launcher installed into DCCache, where the game loads its .dbc content databases from, by
+    // its whole key, with the .dbc it is in (the first one holding it).
+    // shortcut: matched by resource keys and bytes, not by the Sims3Pack's PackageId (dcc.ent's entitlement format is not
+    // known); a .dbc that is not a plain DBPF reads as empty, so nothing is taken for installed
+    public static Dictionary<(uint Type, uint Group, ulong Instance), (string Dbc, Dbpf.Entry Entry)> StoreKeys(string docs)
+    {
+        var keys = new Dictionary<(uint, uint, ulong), (string, Dbpf.Entry)>();
+        foreach (var f in InstalledContent(docs).Where(f => f.EndsWith(".dbc", StringComparison.OrdinalIgnoreCase)))
+            foreach (var e in Dbpf.Index(f).Where(e => e.Type is not (ModKinds.Nmap or ModKinds.Manifest)))
+                keys.TryAdd((e.Type, e.Group, e.Instance), (f, e));
+        return keys;
+    }
+
     // a package's keys and, once a list of names asks for them, its items' names; read again when the file changes
     sealed class Pack
     {
@@ -415,7 +428,7 @@ public static class ModFind
                 foreach (var o in merge.Originals)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var original = Path.GetFullPath(Path.Combine(merge.Dir, Path.GetRelativePath("Mods", o.Rel)));
+                    var original = Path.GetFullPath(ModMerge.KeptPath(merge, o));
                     // (the record is a file anyone can edit: only what is inside the merge's own folder)
                     if (!original.StartsWith(Path.GetFullPath(merge.Dir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
                     foreach (var n in Holds(original))

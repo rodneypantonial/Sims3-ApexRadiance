@@ -4,6 +4,7 @@ using ApexSetup;
 var root = Path.Combine(Path.GetTempPath(), "ApexSetupTest-" + Guid.NewGuid().ToString("N")[..8]);
 var bin = Path.Combine(root, "The Sims 3", "Game", "Bin");
 var docs = Path.Combine(root, "Docs");
+Backups.Pinned = Path.Combine(root, "Backups"); // (what the launcher keeps aside, in the test's own folder)
 var payload = Path.Combine(root, "payload");
 Directory.CreateDirectory(bin);
 Directory.CreateDirectory(docs);
@@ -56,6 +57,10 @@ try
         Check(Releases.Newer("3.2.0", "3.2.0-beta") && !Releases.Newer("3.2.0", "3.2.0") && !Releases.Newer("3.2.0-beta", "3.2.0")
               && Releases.Newer("3.2.0", "3.1.9") && Releases.Newer("3.2.0", "") && !Releases.Newer(null, ""),
               "update check: a final release is newer than its prerelease, an unknown copy is older than any release");
+        Check(Releases.LeavingBeta("5.0.0-beta.1", "4.3.17", false) && !Releases.LeavingBeta("5.0.0-beta.1", "4.3.17", true)
+              && !Releases.LeavingBeta("5.0.0-beta.1", "5.0.0", false) && !Releases.LeavingBeta("5.0.0-beta.1", "5.0.0-beta.1", false)
+              && !Releases.LeavingBeta("4.3.18", "4.3.17", false) && !Releases.LeavingBeta("5.0.0-beta.1", null, false),
+              "stable channel: only a beta ahead of the stable release goes back to it");
         // an Iris Xe on a 2023 driver: Vulkan 1.3 without VK_KHR_load_store_op_none, which DXVK 3 requires
         var old = Gpu.DxvkExtensions.Where(e => e != "VK_KHR_load_store_op_none").Append("VK_EXT_load_store_op_none").ToList();
         Check(Gpu.Lacking(old).SequenceEqual(new[] { "VK_KHR_load_store_op_none" }) && Gpu.Lacking(Gpu.DxvkExtensions).Length == 0,
@@ -253,6 +258,124 @@ try
     // 8. MonoPatcher in, then out; Smooth Patch's ASI next to S3SS is moved away
     await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
     Check(Scan.Run(g, docs).MonoPatcher && File.Exists(Path.Combine(Scan.Packages(docs), "MonoPatcher", "ld_MonoPatcher.package")), "MonoPatcher installed");
+    {
+        // the player's own copy of MonoPatcher's package elsewhere in Mods: a repair brings only the ASI and takes the launcher's copy away;
+        // another build is no copy of it, and removal keeps the player's
+        var mine = Path.Combine(Scan.Packages(docs), "Mine", "ld_MonoPatcher.package");
+        var ours = Path.Combine(Scan.Packages(docs), "MonoPatcher", "ld_MonoPatcher.package");
+        bool NoPackage() => Compat.Check(g, Scan.Run(g, docs), docs).Any(x => x.Text.StartsWith("MonoPatcher's package is not in the Mods folder"));
+        string? Recorded() => Manifest.Load(bin).Files.SingleOrDefault(f => f.Component == Components.MonoPatcher && f.Path.EndsWith(".package"))?.Path;
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(File.Exists(ours) && Recorded() == ours && !NoPackage(), "MonoPatcher: a repair keeps the launcher's own package, not taken for the player's");
+        static bool Refuses(Action a) { try { a(); return false; } catch (SetupException) { return true; } }
+        // the launcher's copy moved within Mods: adopted where it is, never placed twice, and still the launcher's (locked)
+        var mpMoved = Path.Combine(Scan.Packages(docs), "Essential", "ld_MonoPatcher.package");
+        Directory.CreateDirectory(Path.GetDirectoryName(mpMoved)!);
+        File.Move(ours, mpMoved);
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        var row = Mods.List(g, docs, kinds: false).Single(x => x.Path == mpMoved);
+        Check(!File.Exists(ours) && Recorded() == mpMoved && row.Locked && !NoPackage(), "MonoPatcher: its package moved within Mods is adopted there, not placed again");
+        Check(Refuses(() => ModLibrary.Move(row, docs, "Packages")) && Refuses(() => Mods.SetEnabled(row, false, docs)), "MonoPatcher: the Mods screen can't move or turn off the adopted package");
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, new FakeSource(payload) { MonoPatcherPackage = "mp 2" }, null, docs);
+        Check(!File.Exists(ours) && Read(mpMoved) == "mp 2" && Recorded() == mpMoved, "MonoPatcher: an update replaces the adopted package where it is");
+        // an older build of the launcher's mpMoved again: known by the hash recorded, updated where it is
+        var mpMoved2 = Path.Combine(Scan.Packages(docs), "Essential2", "ld_MonoPatcher.package");
+        Directory.Move(Path.GetDirectoryName(mpMoved)!, Path.GetDirectoryName(mpMoved2)!);
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(!File.Exists(ours) && Read(mpMoved2) == "mp" && Recorded() == mpMoved2, "MonoPatcher: an older build of its package moved within Mods is updated where it is");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Check(!File.Exists(mpMoved2), "MonoPatcher: removing it deletes its package where it was moved");
+        Directory.Delete(Path.GetDirectoryName(mpMoved2)!, true);
+        // copies the game does not load never count: one outside Packages, one turned off by an older launcher
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        var loose = Path.Combine(docs, "Mods", "Loose", "ld_MonoPatcher.package");
+        var oldOff = Path.Combine(docs, "Mods", Mods.DisabledName, "Packages", "ld_MonoPatcher.package");
+        foreach (var x in new[] { loose, oldOff }) { Directory.CreateDirectory(Path.GetDirectoryName(x)!); File.Copy(ours, x); }
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(File.Exists(ours) && Recorded() == ours, "MonoPatcher: a copy the game does not load is not the player's");
+        File.Delete(ours);
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(File.Exists(ours) && Recorded() == ours, "MonoPatcher: its package moved where the game does not load it is placed again");
+        Directory.Delete(Path.GetDirectoryName(loose)!, true);
+        Directory.Delete(Path.Combine(docs, "Mods", Mods.DisabledName), true);
+        Directory.CreateDirectory(Path.GetDirectoryName(mine)!);
+        File.WriteAllText(mine, "player's copy");
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(File.Exists(ours) && Read(mine) == "player's copy", "MonoPatcher: another build of its package in Mods leaves the launcher's in place");
+        File.Copy(ours, mine, true);
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(Scan.Run(g, docs).MonoPatcher && !File.Exists(ours) && !Manifest.Load(bin).Files.Any(f => f.Component == Components.MonoPatcher && f.Path.EndsWith(".package")) && File.Exists(mine) && !NoPackage(),
+              "MonoPatcher: with the player's own copy of its package in Mods, a repair brings only the ASI and takes the launcher's copy away");
+        File.Move(mine, mine + ".off");
+        Check(NoPackage(), "MonoPatcher: its ASI without its package is reported");
+        File.Move(mine + ".off", mine);
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Check(File.Exists(mine), "MonoPatcher: removing it keeps the player's own package");
+        Directory.Delete(Path.GetDirectoryName(mine)!, true);
+        await Engine.InstallAsync(g, new[] { Components.MonoPatcher }, src, null, docs);
+        Check(File.Exists(ours), "MonoPatcher: without the player's own package, its package comes back");
+        var mp = new[] { Components.MonoPatcher };
+        var v2 = new FakeSource(payload) { MonoPatcherPackage = "mp 2" };
+        string In(string dir, string file = "ld_MonoPatcher.package") { Directory.CreateDirectory(Path.Combine(Scan.Packages(docs), dir)); return Path.Combine(Scan.Packages(docs), dir, file); }
+        void Drop(string dir) => Directory.Delete(Path.Combine(Scan.Packages(docs), dir), true);
+        void Edit(Action<Manifest> a) { var mf = Manifest.Load(bin); a(mf); mf.Save(); }
+        // a setup.json without hashes (4.3.5) and the launcher's copy moved, then placed again: the moved one stays as the player's and follows the next release
+        var ess = In("Essential");
+        File.Copy(ours, ess);
+        Edit(mf => mf.Files.ForEach(f => f.Sha256 = null));
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        Check(!File.Exists(ours) && Recorded() is null && Read(ess) == "mp", "MonoPatcher: an unhashed record beside an identical copy elsewhere leaves that one copy");
+        await Engine.InstallAsync(g, mp, v2, null, docs);
+        Check(!File.Exists(ours) && Recorded() is null && Read(ess) == "mp 2", "MonoPatcher: the next release updates that copy where it is, never a second build");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Check(Read(ess) == "mp 2", "MonoPatcher: removing it keeps that copy");
+        Drop("Essential");
+        // the launcher's older build moved and the player's copy of the new release elsewhere: the launcher's goes, the player's stays theirs
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        var foo = In("Foo");
+        File.Move(ours, In("Essential"));
+        File.WriteAllText(foo, "mp 2");
+        await Engine.InstallAsync(g, mp, v2, null, docs);
+        Check(!File.Exists(ess) && !File.Exists(ours) && Recorded() is null && Read(foo) == "mp 2", "MonoPatcher: its older build moved beside the player's copy of the release goes, not the player's");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Check(Read(foo) == "mp 2", "MonoPatcher: removing it keeps the player's copy of the release");
+        Drop("Foo");
+        Drop("Essential");
+        // moved and renamed on the way: still found by its record, and the next release updates it there
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        var renamed = In("Essential", "ld_MonoPatcher (2).package");
+        File.Move(ours, renamed);
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        await Engine.InstallAsync(g, mp, v2, null, docs);
+        Check(!File.Exists(ours) && Recorded() == renamed && Read(renamed) == "mp 2", "MonoPatcher: its package moved under another name is updated there, never placed again");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Check(!File.Exists(renamed), "MonoPatcher: removing it deletes its renamed package");
+        // two records of the package (an older launcher run after this one): one record and one copy stay
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        File.Copy(ours, ess);
+        Edit(mf => { mf.Files.Single(f => f.Path == ours).Path = ess; mf.Files.Add(new ManifestFile { Component = Components.MonoPatcher, Path = ours }); });
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        Check(!File.Exists(ours) && Recorded() == ess && Read(ess) == "mp", "MonoPatcher: two records of its package end as one copy");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Drop("Essential");
+        // the player's older file the launcher set aside is not put back beside the player's copy of the release
+        Directory.CreateDirectory(Path.GetDirectoryName(ours)!);
+        File.WriteAllText(ours, "player's old build");
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        File.Copy(ours, foo = In("Foo"));
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        Check(!File.Exists(ours) && Read(foo) == "mp", "MonoPatcher: an older build it set aside stays aside when the player keeps the release");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        Drop("Foo");
+        // a second copy in MonoPatcher's own folder is the launcher's (removal sweeps that folder), never the player's
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        File.Copy(ours, In("MonoPatcher", "ld_MonoPatcher (2).package"));
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        Check(File.Exists(ours) && Recorded() == ours, "MonoPatcher: a copy in its own folder is not the player's");
+        Engine.Remove(g, Components.MonoPatcher, docs);
+        await Engine.InstallAsync(g, mp, src, null, docs);
+        Check(File.Exists(ours) && Recorded() == ours, "MonoPatcher: back in its own folder");
+    }
     var rcfg = Path.Combine(docs, "Mods", "Resource.cfg");
     var rcfgOld = Read(rcfg);
     File.WriteAllText(rcfg, "Priority 500\r\nPackedFile Packages/*.package\r\n");
@@ -273,7 +396,6 @@ try
     File.WriteAllText(B("TS3Patch.asi"), "smooth");
     await Engine.InstallAsync(g, Array.Empty<string>(), src, null, docs); // nothing to copy: only the fixes run
     Check(!File.Exists(B("TS3Patch.asi")), "Smooth Patch ASI next to S3SS moved away");
-    Check(KnownMods.Found(bin, docs).Any(m => m.Name.StartsWith("simler90")), "simler90 detected as a known mod");
 
     // 9. Sims 3 Performance Patch from the player's download (a zip), next to S3SS: its ShortWaitSpin is set to 0 by the install,
     // ThreadStackDiet is left as it came
@@ -362,6 +484,7 @@ try
     File.WriteAllText(B("ts3native.ini"), "player switches");
     await Engine.InstallAsync(g, new[] { Components.Modernization }, src, null, docs);
     Check(Read(B("ts3native.ini")) == "player switches", "ts3native.ini edits kept on repair");
+    Check(Read(B("ts3native.ini.shipped")) == "ini 0.2.10", "the release's ts3native.ini kept as ts3native.ini.shipped for the next update's merge");
     // the experimental channel: a channel change copies the player's ini next to it with the time and writes the channel's;
     // an update within the channel keeps it; back to stable copies and replaces it again
     var expSrc = new FakeSource(payload) { ModVersion = "0.2.13-exp.20261117", ModernizationExperimental = true };
@@ -383,8 +506,26 @@ try
     Check(iniBaks.Length == 2 && iniBaks.Any(f => f.EndsWith("ts3native.ini.stable.bak")) && iniBaks.Any(f => f.EndsWith("ts3native.ini.experimental.bak")),
           "switching channels again keeps one copy per channel left, not one per switch");
     foreach (var f in iniBaks) File.Delete(f);
+    {
+        // ts3fixes.package moved within Mods is adopted there and removed there; the player's own copy is never taken
+        var fixes = Path.Combine(Scan.Packages(docs), "ts3fixes.package");
+        var movedFixes = Path.Combine(Scan.Packages(docs), "Fixes", "ts3fixes.package");
+        Directory.CreateDirectory(Path.GetDirectoryName(movedFixes)!);
+        File.Move(fixes, movedFixes);
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, src, null, docs);
+        Check(!File.Exists(fixes) && Manifest.Load(bin).Files.Any(f => f.Path == movedFixes), "ts3fixes.package moved within Mods is adopted there, not placed again");
+        Engine.Remove(g, Components.Modernization, docs);
+        Check(!File.Exists(movedFixes) && !File.Exists(fixes), "removing Sims 3 Modernization deletes ts3fixes.package where it was moved");
+        File.WriteAllText(movedFixes, "pkg");
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, src, null, docs);
+        Check(!File.Exists(fixes) && !Manifest.Load(bin).Files.Any(f => f.Path.EndsWith("ts3fixes.package")), "the player's own ts3fixes.package: none placed, not the launcher's");
+        Engine.Remove(g, Components.Modernization, docs);
+        Check(Read(movedFixes) == "pkg", "removing Sims 3 Modernization keeps the player's own ts3fixes.package");
+        Directory.Delete(Path.GetDirectoryName(movedFixes)!, true);
+        await Engine.InstallAsync(g, new[] { Components.Modernization }, src, null, docs);
+    }
     Engine.Remove(g, Components.Modernization, docs);
-    Check(!File.Exists(B("ts3native.ini")), "ts3native.ini removed with Modernization");
+    Check(!File.Exists(B("ts3native.ini")) && !File.Exists(B("ts3native.ini.shipped")), "ts3native.ini removed with Modernization");
 
     // 16. a read-only file does not stop a compatibility fix
     File.WriteAllText(B("ts3native.asi"), "ts3native");
@@ -887,6 +1028,18 @@ finally
     Check(Engine.PickModernization(steamOnly, new[] { exp17 }, Edition.EA, true) is null, "no build for the edition in any channel: none");
     Check(Engine.PickModernization(steamOnly, null, Edition.Steam, true) is null && Engine.PickModernization(steamOnly, null, Edition.Steam, false) == steamOnly,
           "a failed listing: experimental unknown (no update, no move to stable), stable still the latest release");
+    Check(Releases.Newer("4.4.0-beta.2", "4.4.0-beta.1") && Releases.Newer("4.4.0-beta.10", "4.4.0-beta.9") && !Releases.Newer("4.4.0-beta.1", "4.4.0-beta.2")
+          && Releases.Newer("4.4.0", "4.4.0-beta.3") && !Releases.Newer("4.4.0-beta.3", "4.4.0") && !Releases.Newer("4.3.12", "4.4.0-beta.1")
+          && Releases.Newer("4.4.0-beta.1", "4.3.12"),
+          "beta channel: a later -beta.N is newer, the final release beats its betas, no update back to an older stable one");
+    {
+        var stable = new Release(Releases.Apex, "v4.3.12", []);
+        var b1 = new Release(Releases.Apex, "v4.4.0-beta.1", []); var b2 = new Release(Releases.Apex, "v4.4.0-beta.2", []);
+        var oldBeta = new Release(Releases.Apex, "v4.3.0-beta.5", []); var kit = new Release(Releases.Apex, "kit-120-3", []);
+        Check(Releases.PickApex(stable, new[] { b1, b2, oldBeta, kit, stable }, true) == b2, "beta channel: the newest -beta. release, never a test kit");
+        Check(Releases.PickApex(stable, new[] { oldBeta, kit }, true) == stable && Releases.PickApex(stable, new[] { b2 }, false) == stable
+              && Releases.PickApex(stable, null, true) == stable, "beta channel: the stable release when it is newer, when off, or when the listing failed");
+    }
     Check(Releases.Newer("0.2.13-exp.20261117.2", "0.2.13-exp.20261117") && Releases.Newer("0.2.13-exp.20261117.3", "0.2.13-exp.20261117.2")
           && !Releases.Newer("0.2.13-exp.20261117", "0.2.13-exp.20261117.2") && Releases.Newer("0.2.13-exp.20261118", "0.2.13-exp.20261117.9"),
           "a second build on the same day is newer");
@@ -1397,10 +1550,176 @@ catch (Exception e) { Console.WriteLine("info this PC: Vulkan driver not asked: 
         var quoted = false;
         try { Launch.Args("a\"b"); } catch (ArgumentException) { quoted = true; }
         Check(quoted, "a save name with a quote is refused");
+        {
+            // a save's experience: Play writes its options, the game's closing puts the earlier ones back
+            var keepData = Paths.LocalAppData;
+            var xp = Path.Combine(Path.GetTempPath(), "apex-xp-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(xp);
+            Paths.LocalAppData = Path.Combine(xp, "data");
+            try
+            {
+                var ini = Path.Combine(xp, "Options.ini");
+                File.WriteAllText(ini, "[options]\r\nenableaging = 1\r\nagingstagelengthelder = 17\r\nenablevampires = 1\r\nlightingquality = 3\r\n");
+                var mine = new SaveExperience { Game = { ["agingstagelengthelder"] = "30", ["enablevampires"] = "0" }, Graphics = { ["lightingquality"] = "2" } };
+                SaveExperiences.Set("Rugabaixa.sims3", mine);
+                var now = SaveExperiences.Now(xp);
+                var changes = SaveExperiences.Changes(SaveExperiences.Of("Rugabaixa.sims3"), now);
+                var applied = SaveExperiences.Apply("Rugabaixa.sims3", xp, SaveExperiences.Of("Rugabaixa.sims3"), remember: true);
+                var during = SaveExperiences.Now(xp);
+                var back = SaveExperiences.Restore();
+                var after = SaveExperiences.Now(xp);
+                Check(changes.Count == 3 && applied == 3 && during["agingstagelengthelder"] == "30" && during["enablevampires"] == "0" && during["lightingquality"] == "2"
+                      && back == 3 && after["agingstagelengthelder"] == "17" && after["enablevampires"] == "1" && after["lightingquality"] == "3" && after["enableaging"] == "1"
+                      && File.ReadAllText(ini).Contains("\r\n") && SaveExperiences.Load().Applied is null,
+                    "a save's experience: Play writes its options, closing the game puts the earlier ones back, the file's line ends kept");
+                // what the player changes in the game is kept; a value edited on the save's page meanwhile stays
+                SaveExperiences.Apply("Rugabaixa.sims3", xp, SaveExperiences.Of("Rugabaixa.sims3"), remember: true);
+                var wrote = SaveExperiences.Load().Applied!.Wrote;
+                File.WriteAllText(ini, File.ReadAllText(ini).Replace("enablevampires = 0", "enablevampires = 1"));
+                var edited = SaveExperiences.Of("Rugabaixa.sims3");
+                edited.Game["agingstagelengthelder"] = "40";
+                SaveExperiences.Set("Rugabaixa.sims3", edited);
+                SaveExperiences.Capture("Rugabaixa.sims3", xp, wrote);
+                SaveExperiences.Restore();
+                var kept = SaveExperiences.Of("Rugabaixa.sims3");
+                Check(kept.Game["enablevampires"] == "1" && kept.Game["agingstagelengthelder"] == "40" && SaveExperiences.Now(xp)["agingstagelengthelder"] == "17",
+                    "a save's experience keeps what was changed in the game and what was edited on its page meanwhile");
+                SaveExperiences.Set("Rugabaixa.sims3", new SaveExperience());
+                Check(!SaveExperiences.Load().Saves.ContainsKey("Rugabaixa.sims3"), "an emptied experience is removed");
+                // an option that already was the save's value goes back too when the player changes it in the game
+                File.WriteAllText(ini, "[options]\r\nenableaging = 1\r\n");
+                SaveExperiences.Set("Same.sims3", new SaveExperience { Game = { ["enableaging"] = "1" } });
+                var same = SaveExperiences.Apply("Same.sims3", xp, SaveExperiences.Of("Same.sims3"), remember: true);
+                var sameWrote = SaveExperiences.Load().Applied?.Wrote;
+                File.WriteAllText(ini, "[options]\r\nenableaging = 0\r\n");
+                if (sameWrote is not null) SaveExperiences.Capture("Same.sims3", xp, sameWrote);
+                SaveExperiences.Restore();
+                Check(same == 0 && sameWrote is not null && SaveExperiences.Now(xp)["enableaging"] == "1" && SaveExperiences.Of("Same.sims3").Game["enableaging"] == "0",
+                    "a save's experience: an option changed in the game that matched before Play goes back to the player's own when the game closes");
+                // a restore still due keeps the player's own options through a Play that is not to go back
+                File.WriteAllText(ini, "[options]\r\nenableaging = 1\r\n");
+                SaveExperiences.Apply("Same.sims3", xp, SaveExperiences.Of("Same.sims3"), remember: true);
+                SaveExperiences.Set("Other.sims3", new SaveExperience { Game = { ["enableaging"] = "1", ["enablevampires"] = "0" } });
+                SaveExperiences.Apply("Other.sims3", xp, SaveExperiences.Of("Other.sims3"), remember: false);
+                var due = SaveExperiences.Load().Applied;
+                SaveExperiences.Restore();
+                Check(due?.Save == "Other.sims3" && due.Before["enableaging"] == "1" && SaveExperiences.Now(xp)["enableaging"] == "1" && SaveExperiences.Now(xp)["enablevampires"] is null,
+                    "a save's experience: a restore still due is kept by a Play that is not to go back, and puts the player's options back");
+                // a file held a moment fails a change instead of storing over every save's experience; one that is not JSON is kept aside
+                var xfile = Path.Combine(Paths.Data, "save-experiences.json");
+                var xwas = File.ReadAllText(xfile);
+                var xwait = Fs.RetryDelay;
+                Fs.RetryDelay = TimeSpan.Zero;
+                var xthrew = false;
+                using (new FileStream(xfile, FileMode.Open, FileAccess.Read, FileShare.None))
+                    try { SaveExperiences.Set("Third.sims3", new SaveExperience { ModProfile = "x" }); } catch (IOException) { xthrew = true; }
+                Fs.RetryDelay = xwait;
+                File.WriteAllText(xfile, "{ not json");
+                SaveExperiences.Set("Third.sims3", new SaveExperience { ModProfile = "x" });
+                Check(xthrew && xwas.Contains("Same.sims3") && SaveExperiences.Of("Third.sims3").ModProfile == "x"
+                      && Directory.EnumerateFiles(Paths.Data, "save-experiences.json.corrupt-*").Any(f => File.ReadAllText(f) == "{ not json"),
+                    "a save's experience: a held file fails the change and stores nothing; a damaged one is kept aside before it starts anew");
+                // what older launchers kept next to the game's folders moves to Backups; a file already there is never replaced
+                var bdocs = Path.Combine(xp, "Electronic Arts", "The Sims 3");
+                void Put(string rel, string text) { var f = Path.Combine(bdocs, rel); Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, text); }
+                Put(@"Saves backups (Apex Launcher)\Family 1.zip", "zip");
+                Put(@"Mods\Disabled (Apex Launcher)\Packages\Off.package", "off");
+                Put(@"Saves kept (Apex Launcher)\Kept.sims3\Meta.data", "kept");
+                Put(@"Apex Radiance\game settings\Options.ini", "first");
+                var clash = Path.Combine(Backups.Of(bdocs, Backups.GameSettings), "Options.ini");
+                Directory.CreateDirectory(Path.GetDirectoryName(clash)!);
+                File.WriteAllText(clash, "already");
+                var bleft = Backups.Move(bdocs);
+                var list = Mods.List(new Game(xp, xp, "TS3.exe", Edition.EA, "1.69"), bdocs, kinds: false);
+                Check(Backups.Of(bdocs) == Path.Combine(Backups.Root, "The Sims 3")
+                      && File.ReadAllText(Path.Combine(Backups.Of(bdocs, Backups.SaveBackups), "Family 1.zip")) == "zip"
+                      && File.Exists(Path.Combine(Backups.Of(bdocs, Backups.ModsOff), "Packages", "Off.package"))
+                      && File.Exists(Path.Combine(Backups.Of(bdocs, Backups.SavesKept), "Kept.sims3", "Meta.data"))
+                      && File.ReadAllText(clash) == "already" && bleft.Count == 1 && File.ReadAllText(bleft[0]) == "first"
+                      && !Directory.Exists(Path.Combine(bdocs, "Mods", "Disabled (Apex Launcher)")) && !Directory.Exists(Path.Combine(bdocs, "Saves backups (Apex Launcher)"))
+                      && list.Single(m => m.Name == "Off.package") is { Enabled: false } off && off.Rel == Path.Combine("Mods", "Packages", "Off.package")
+                      && SaveCopies.DocsOfSave(Path.Combine(SaveCopies.StoredDir(bdocs), "Kept.sims3")) == Path.GetFullPath(bdocs),
+                    "backups: older folders move to one Backups folder per game, a file already there stays, a mod moved there is still off");
+                // two Documents folders of the same name, swapped by renaming (one per game): each keeps its own folder
+                string Ea(string at) => Path.Combine(xp, at, "Electronic Arts", "The Sims 3");
+                Directory.CreateDirectory(Ea("one")); Directory.CreateDirectory(Ea("two"));
+                var (first, second) = (Backups.Of(Ea("one")), Backups.Of(Ea("two")));
+                Directory.Move(Path.Combine(xp, "one"), Path.Combine(xp, "aside"));
+                Directory.Move(Path.Combine(xp, "two"), Path.Combine(xp, "one"));
+                Backups.Reload();
+                Check(first != second && Path.GetFileName(second).StartsWith("The Sims 3 (") && Backups.Of(Ea("one")) == second && Backups.Of(Ea("aside")) == first,
+                    "backups: a Documents folder swapped with another by name keeps its own folder in Backups");
+                // its id file lost: found again by the owner written in its folder; one held by another program: no new id
+                File.Delete(Path.Combine(Ea("one"), Backups.IdFile));
+                Backups.Reload();
+                var refound = Backups.Of(Ea("one")) == second && Backups.Has(Ea("one"));
+                var (wait, idAside) = (Fs.RetryDelay, File.ReadAllText(Path.Combine(Ea("aside"), Backups.IdFile)));
+                Fs.RetryDelay = TimeSpan.Zero;
+                Backups.Reload();
+                using (new FileStream(Path.Combine(Ea("aside"), Backups.IdFile), FileMode.Open, FileAccess.Read, FileShare.None)) Backups.Of(Ea("aside"));
+                // the second of two same-name folders, its id held: its own folder, never the first one's plain name; one no
+                // folder names as its owner stops instead of borrowing another's
+                Backups.Reload();
+                string? heldOwn;
+                using (new FileStream(Path.Combine(Ea("one"), Backups.IdFile), FileMode.Open, FileAccess.Read, FileShare.None)) heldOwn = Backups.Of(Ea("one"));
+                Directory.CreateDirectory(Ea("three"));
+                var folders = Directory.GetDirectories(Backups.Root).Length;
+                File.WriteAllText(Path.Combine(Ea("three"), Backups.IdFile), Guid.NewGuid().ToString("N"));
+                var heldStops = false;
+                using (new FileStream(Path.Combine(Ea("three"), Backups.IdFile), FileMode.Open, FileAccess.Read, FileShare.None))
+                    try { Backups.Of(Ea("three")); } catch (SetupException) { heldStops = true; }
+                Fs.RetryDelay = wait;
+                Check(heldOwn == second && heldStops && Directory.GetDirectories(Backups.Root).Length == folders,
+                    "backups: a Documents folder whose id can't be read gets only the folder that names it as owner, or stops; never another's");
+                Check(refound && File.ReadAllText(Path.Combine(Ea("aside"), Backups.IdFile)) == idAside && Backups.Of(Ea("aside")) == first,
+                    "backups: a Documents folder that lost its id file finds its folder again; one whose id can't be read now is not given a new one");
+                // the Backups folder moved to one the player picks, then back to the usual one, each game's folder following
+                var pinned = Backups.Pinned;
+                Backups.Pinned = null; Backups.Reload();
+                try
+                {
+                    var usual = Backups.Root;
+                    var ours = Backups.Of(Ea("aside"));
+                    File.WriteAllText(Path.Combine(ours, "kept.txt"), "x");
+                    var picked = Path.Combine(xp, "picked");
+                    var away = Backups.MoveRoot(Backups.Target(picked), []);
+                    var there = Backups.Of(Ea("aside"));
+                    var keptThere = File.Exists(Path.Combine(there, "kept.txt"));
+                    var crowded = Path.Combine(xp, "crowded");
+                    Directory.CreateDirectory(crowded); File.WriteAllText(Path.Combine(crowded, "other.txt"), "x");
+                    var home = Backups.MoveRoot(Backups.Target(usual), []);
+                    var held = Path.Combine(Backups.Of(Ea("aside")), "held.txt");
+                    File.WriteAllText(held, "x");
+                    var heldBack = false;
+                    using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None))
+                        try { Backups.MoveRoot(Backups.Target(Path.Combine(xp, "elsewhere")), []); } catch (SetupException) { heldBack = true; }
+                    Check(heldBack && Backups.Root == usual && File.Exists(held) && File.Exists(Path.Combine(Backups.Of(Ea("aside")), "kept.txt"))
+                          && !Directory.Exists(Path.Combine(xp, "elsewhere")),
+                        "backups: a file in use puts everything back, the folder stays where it was and the one made for it is gone");
+                    File.Delete(held);
+                    // a folder that already holds files of its own: a move stopped by one of them takes back only what it moved
+                    var pre = Path.Combine(xp, "pre", Path.GetFileName(Backups.Of(Ea("aside"))));
+                    Directory.CreateDirectory(pre);
+                    File.WriteAllText(Path.Combine(pre, "kept.txt"), "theirs");
+                    File.WriteAllText(Path.Combine(pre, "theirs.txt"), "x");
+                    var stopped = false;
+                    try { Backups.MoveRoot(Path.Combine(xp, "pre"), []); } catch (SetupException e) { stopped = e.Key.Contains("nothing was moved"); }
+                    Check(stopped && Backups.Root == usual && File.Exists(Path.Combine(pre, "theirs.txt")) && File.ReadAllText(Path.Combine(pre, "kept.txt")) == "theirs"
+                          && !File.Exists(Path.Combine(Backups.Of(Ea("aside")), "theirs.txt")) && File.Exists(Path.Combine(Backups.Of(Ea("aside")), "kept.txt")),
+                        "backups: a move stopped by a file already in the new folder takes back only what it moved");
+                    Check(away.Count == 0 && there == Path.Combine(picked, Path.GetFileName(ours)) && keptThere
+                          && home.Count == 0 && Backups.Root == usual && !Backups.Chosen && File.Exists(Path.Combine(Backups.Of(Ea("aside")), "kept.txt"))
+                          && Backups.Target(crowded) == Path.Combine(crowded, "Apex Launcher backups"),
+                        "backups: the folder moves to an empty one picked and back to the usual one; a folder holding other things gets one of its own");
+                }
+                finally { Backups.Pinned = pinned; Backups.Reload(); }
+            }
+            finally { Paths.LocalAppData = keepData; Directory.Delete(xp, true); }
+        }
         Check(Session.IsTestRun(@"C:\Games\The Sims 3\Game\Bin\TS3W.exe -NoInactiveIdle -ApexTestAgent:1") && !Session.IsTestRun(@"TS3W.exe -worldFile:""Sunset.sims3""") && !Session.IsTestRun(null),
             "a session does not follow Apex Radiance's test runner as a restart of the game");
         Check(Launch.EaParams(null) == "-editInGameMode:true -apexDirect" && Launch.EaParams("West Arbor") == "-worldFile:West Arbor.sims3\" -editInGameMode:true -apexDirect"
-            && Launch.CanStartDirect("4.1.6") && Launch.CanStartDirect("4.2.0") && !Launch.CanStartDirect("4.1.5") && !Launch.CanStartDirect(null),
+            && Launch.CanStartDirect("4.2.2") && Launch.CanStartDirect("4.3.0") && Launch.CanStartDirect("4.4.0-beta.1") && !Launch.CanStartDirect("4.2.1-beta.2") && !Launch.CanStartDirect("4.2.1") && !Launch.CanStartDirect("4.1.6") && !Launch.CanStartDirect(null),
             "the EA app copy skips the Sims 3 launcher, the save first and closed by a quote for the EA app's own");
         var eaRoot = Path.Combine(Path.GetTempPath(), "apex-ea-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(eaRoot, "__Installer"));
@@ -1443,8 +1762,13 @@ catch (Exception e) { Console.WriteLine("info this PC: Vulkan driver not asked: 
         Check(refused == 2 && File.Exists(hair), "a locked mod, or any mod while the game runs, is not moved");
         Mods.SetEnabled(Mods.List(lg, ldocs).Single(m => m.Name == "script.package"), false, ldocs);
         File.WriteAllText(script, "a copy the player put back"); // (the same name back by hand)
-        Check(Mods.EnableAll(lg, ldocs) == 1 && File.Exists(Path.Combine(Path.GetDirectoryName(script)!, "script (2).package"))
-            && !Directory.Exists(Mods.Disabled(ldocs)), "every switched-off mod goes back; a name taken meanwhile gets (2)");
+        var offScript = Mods.List(lg, ldocs).Single(m => m.Name == "script.package" && !m.Enabled);
+        var onRefused = false;
+        try { Mods.SetEnabled(offScript, true, ldocs); } catch (SetupException) { onRefused = true; }
+        Check(onRefused && Mods.EnableAll(lg, ldocs) == 0 && File.ReadAllText(script) == "a copy the player put back" && File.Exists(offScript.Path)
+            && !File.Exists(Path.Combine(Path.GetDirectoryName(script)!, "script (2).package")), "a switched-off mod whose place holds another version stays off: never beside it as (2)");
+        File.Copy(offScript.Path, script, true); // (the same bytes back by hand: the switched-off copy just goes)
+        Check(Mods.EnableAll(lg, ldocs) == 1 && File.Exists(script) && !File.Exists(offScript.Path) && !Directory.Exists(Mods.Disabled(ldocs)), "every switched-off mod goes back; an identical copy in its place is not loaded twice");
 
         // the mod checks' place: a finding marks its files, a check that throws does not stop the others
         ModChecks.All.Add(new FakeModCheck(false));
@@ -1536,6 +1860,10 @@ catch (Exception e) { Console.WriteLine("info this PC: Vulkan driver not asked: 
         Check(LauncherInstall.Registered() && LauncherInstall.RunsAtStartup() && File.Exists(LauncherInstall.StartMenuLink) && File.Exists(LauncherInstall.DesktopLink),
             "Installed apps entry, Start menu and desktop shortcuts, start with Windows");
         Check(LauncherInstall.OffersOpenWith(), "the launcher is offered in Open with for .package");
+        LauncherInstall.Register(Paths.InstalledExe, "2.0.0", desktop: true, openFiles: false);
+        Check(!LauncherInstall.OffersOpenWith() && LauncherInstall.Registered(), "open with turned off: taken back at the next registration, the rest stays");
+        LauncherInstall.SetOpenWith(Paths.InstalledExe, true);
+        Check(LauncherInstall.OffersOpenWith(), "open with turned on again");
         LauncherInstall.RemoveTraces();
         Check(!LauncherInstall.Registered() && !LauncherInstall.RunsAtStartup() && !File.Exists(LauncherInstall.StartMenuLink) && !File.Exists(LauncherInstall.DesktopLink)
             && !LauncherInstall.OffersOpenWith(), "uninstall removes the entry, the shortcuts, the Run value and Open with");
@@ -1713,15 +2041,21 @@ catch (Exception e) { Console.WriteLine("info this PC: Vulkan driver not asked: 
 ModConflictsTests.Run(Check);
 InstallTests.Run(Check);
 DesignTests.Run(Check);
+SendLogsTests.Run(Check);
+KitsTests.Run(Check);
 ModMergeTests.Run(Check);
+ModMergeBreakTests.Run(Check);
 MergeDraftTests.Run(Check);
 ModKindsTests.Run(Check);
 GameSettingsTests.Run(Check);
+IniMergeTests.Run(Check);
 HealthTests.Run(Check);
 ModToolsTests.Run(Check);
 ModLoadOrderTests.Run(Check);
 ModProfilesTests.Run(Check);
 ModAddTests.Run(Check);
+ModAddBreakTests.Run(Check);
+ModHuntBreakTests.Run(Check);
 GalleryTests.Run(Check);
 DefaultReplacementsTests.Run(Check);
 ModInspectTests.Run(Check);
@@ -1807,6 +2141,7 @@ sealed class FakeSource : ISource
     readonly string _dir;
     public FakeSource(string dir) { _dir = dir; Directory.CreateDirectory(dir); }
     public string ModVersion { get; init; } = "0.2.10";
+    public string MonoPatcherPackage { get; init; } = "mp";
     public bool ModernizationExperimental { get; init; }
 
     string Make(string rel, string text) { var p = Path.Combine(_dir, rel); Directory.CreateDirectory(Path.GetDirectoryName(p)!); File.WriteAllText(p, text); return p; }
@@ -1825,7 +2160,7 @@ sealed class FakeSource : ISource
             Components.MonoPatcher => new()
             {
                 (Make(@"mp\MonoPatcher.asi", "mp"), Path.Combine(b, "MonoPatcher.asi")),
-                (Make(@"mp\ld_MonoPatcher.package", "mp"), Path.Combine(Scan.Packages(docs), "MonoPatcher", "ld_MonoPatcher.package")),
+                (Make(@"mp\ld_MonoPatcher.package", MonoPatcherPackage), Path.Combine(Scan.Packages(docs), "MonoPatcher", "ld_MonoPatcher.package")),
             },
             Components.Modernization => new()
             {

@@ -162,7 +162,36 @@ public sealed partial class MainWindow
     async Task ClearCachesAfterMerge()
     {
         try { await ModWork(() => GameCaches.Clean(Docs)); ModsResult(T("Caches cleared. The game rebuilds them when it starts."), null); }
-        catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("Nothing was changed"), ErrorText(e)); }
+        catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, CacheCleanFailed(e), ErrorText(e)); }
+    }
+
+    // a profile switch the launcher was stopped in: finished or undone from here (nothing else moves mods until then)
+    void OfferResume(ProfileSwitch? stopped)
+    {
+        if (stopped is null || ModsInfo.IsOpen) return;
+        SetInfo(ModsInfo, InfoBarSeverity.Warning, T("A profile switch did not finish"), T("The launcher was closed while it moved your mods. Some are switched and some are not."), T("Choose"), ChooseResume);
+    }
+
+    async void ChooseResume()
+    {
+        if (ModsBusy()) return;
+        var r = await ShowDialog(new ContentDialog
+        {
+            Tag = "layers", Title = T("Finish the profile switch?"), Content = Design.Dialogs.Words(T("Finish it so every mod is as the profile has it, or put every mod back as it was before.")),
+            PrimaryButtonText = T("Finish the switch"), SecondaryButtonText = T("Put mods back"), CloseButtonText = T("Cancel"),
+            DefaultButton = ContentDialogButton.Primary, XamlRoot = Content.XamlRoot,
+        });
+        if (r == ContentDialogResult.None) return;
+        var finish = r == ContentDialogResult.Primary;
+        try
+        {
+            var mods = await ModsNow();
+            await ModWork(() => ModProfiles.Resume(finish, mods, Docs));
+            ModsResult(finish ? T("The profile switch is finished") : T("Every mod is as it was before"), null);
+        }
+        // (the way to choose again stays on the bar: every other change of mods waits for this one)
+        catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("Nothing was changed"), ErrorText(e), T("Choose"), ChooseResume); }
+        await ModsAgain();
     }
 
     // mods a merge that is gone still keeps: said on the Mods screen, with the way back
@@ -212,31 +241,30 @@ public sealed partial class MainWindow
                 T("Each round, the launcher turns off half of the {0} mods that are on. You play, then say if the problem is still there. After about {1} rounds the launcher finds the mod that causes it. You can stop at any time, and every mod goes back as it was.", suspects, rounds)
                 + "\n\n" + T("During the search, don't overwrite your save. It would lose objects and outfits from the mods that are off. Use Save As, or quit without saving."),
                 T("Start"))) return;
-        try { ModHunt.Start(Mods.List(_game!, Docs, kinds: false), Docs, _modLooks.Select(p => _mods.FirstOrDefault(m => m.Path == p)?.Rel).OfType<string>()); }
+        // (half the mods move each round: off the UI thread, so a locked file's retries never freeze the window)
+        var (g, docs, looks) = (_game!, Docs, _modLooks.Select(p => _mods.FirstOrDefault(m => m.Path == p)?.Rel).OfType<string>().ToList());
+        try { await ModWork(() => { ModHunt.Start(Mods.List(g, docs, kinds: false), docs, looks); return 0; }); } // (ModWork: the window and Quit wait while mods move)
         catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("The search did not start"), ErrorText(e)); return; }
-        _modsLoaded = false;
-        _folderSig = "";
-        await LoadModsAsync();
+        await ModsAgain(); // (Health too: the mods it judged moved)
     }
 
     async Task HuntAnswer(bool still)
     {
         if (ModsBusy()) return;
-        try { ModHunt.Answer(still, Mods.List(_game!, Docs, kinds: false), Docs); }
+        var (g, docs) = (_game!, Docs);
+        try { await ModWork(() => { ModHunt.Answer(still, Mods.List(g, docs, kinds: false), docs); return 0; }); }
+        catch (SetupException e) when (e.Key == ModHunt.RoundAgain) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Warning, T("Finding a problem mod: round {0}", ModHunt.Current()?.Round ?? 1), ErrorText(e)); }
         catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("Nothing was changed"), ErrorText(e)); }
-        _modsLoaded = false;
-        _folderSig = "";
-        await LoadModsAsync();
+        await ModsAgain(); // (Health too: the mods it judged moved)
     }
 
     async Task HuntStop()
     {
         if (ModsBusy()) return;
-        try { ModHunt.Stop(Mods.List(_game!, Docs, kinds: false), Docs); }
+        var (g, docs) = (_game!, Docs);
+        try { await ModWork(() => { ModHunt.Stop(Mods.List(g, docs, kinds: false), docs); return 0; }); }
         catch (Exception e) { App.Log(e); SetInfo(ModsInfo, InfoBarSeverity.Error, T("Some mods were not put back"), ErrorText(e)); }
-        _modsLoaded = false;
-        _folderSig = "";
-        await LoadModsAsync();
+        await ModsAgain(); // (Health too: the mods it judged moved)
     }
 
     // the hunt's bar over the list: the round, a bar, the two answers and Stop; at the end, the mod it found
@@ -260,7 +288,12 @@ public sealed partial class MainWindow
             var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             if (found is not null && _modRows.FirstOrDefault(r => r.File.Rel.Equals(found, StringComparison.OrdinalIgnoreCase)) is { } row)
             {
-                acts.Children.Add(Button(T("Turn it off"), () => { if (ModsBusy()) return; SetMods([row], false); ModHunt.Forget(); HuntBanner(); }, accent: true));
+                acts.Children.Add(Button(T("Turn it off"), async () =>
+                {
+                    if (ModsBusy()) return;
+                    await SetModsAsync([row], false);
+                    if (!row.File.Enabled) { ModHunt.Forget(); HuntBanner(); } // (not moved, the game open: the banner keeps the mod's name)
+                }, accent: true));
                 acts.Children.Add(Button(T("Show it"), () =>
                 {
                     // (filters or Show in Mods could hide it)

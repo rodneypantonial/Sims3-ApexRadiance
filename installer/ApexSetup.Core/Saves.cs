@@ -17,17 +17,21 @@ public static class Saves
         if (!Directory.Exists(dir)) return [];
         var list = new List<Save>();
         foreach (var d in Directory.EnumerateDirectories(dir, "*.sims3"))
-        {
-            var newest = DateTime.MinValue;
-            try
-            {
-                foreach (var f in Directory.EnumerateFiles(d).Where(f => !Passing(f)))
-                    if (!f.EndsWith(".backup", StringComparison.OrdinalIgnoreCase) && File.GetLastWriteTime(f) is var t && t > newest) newest = t;
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            if (newest > DateTime.MinValue) list.Add(new Save(d, Path.GetFileNameWithoutExtension(d), newest));
-        }
+            if (LastWrite(d) is var newest && newest > DateTime.MinValue) list.Add(new Save(d, Path.GetFileNameWithoutExtension(d), newest));
         return list.OrderByDescending(s => s.LastPlayed).ToList();
+    }
+
+    // when a save folder's newest file was written; MinValue when it holds none (empty, missing or unreadable)
+    internal static DateTime LastWrite(string d)
+    {
+        var newest = DateTime.MinValue;
+        try
+        {
+            foreach (var f in Directory.EnumerateFiles(d).Where(f => !Passing(f)))
+                if (!f.EndsWith(".backup", StringComparison.OrdinalIgnoreCase) && File.GetLastWriteTime(f) is var t && t > newest) newest = t;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return newest;
     }
 
     public static Save? Newest(string docs) => List(docs).FirstOrDefault();
@@ -40,7 +44,7 @@ public static class Saves
 
     // the folder the player chose, else the launcher's own in Documents
     public static string BackupDir(string docs) => BackupChoices.Load().FolderOf(docs) ?? OwnBackupDir(docs);
-    public static string OwnBackupDir(string docs) => Path.Combine(docs, "Saves backups (Apex Launcher)");
+    public static string OwnBackupDir(string docs) => ApexSetup.Backups.Of(docs, ApexSetup.Backups.SaveBackups);
 
     // a zip of the save folder, checked file by file before it counts (SaveCopies.Zip); the save itself is only read.
     // note: why the launcher made it by itself (SaveCopies.BeforeClean). The uninstall never deletes these.

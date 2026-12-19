@@ -36,17 +36,17 @@ public sealed partial class MainWindow
     void RefreshLauncher()
     {
         WindowTitle.Text = Maintenance ? T("Apex Launcher (administrator)") : "Apex Launcher";
-        HealthBadge.Visibility = _game is not null && _healthState != HealthState.Ready ? Visibility.Visible : Visibility.Collapsed;
+        HealthBadgeNow();
         switch (_step)
         {
             case Home: BuildHome(); break;
             case ModsScreen: FillMods(); break;
             case WorldsScreen: BuildWorlds(); break;
-            case SavesScreen: FillSaves(); break;
+            case SavesScreen: FillSaves(retry: true); break;
             case HealthScreen: BuildHealth(); break;
             case NewsScreen: BuildNews(); break;
             case SettingsScreen: BuildSettings(); break;
-            case GalleryScreen: BuildGallery(); break;
+            case GalleryScreen: if (!_behind) BuildGallery(); break;
             case GameSettingsScreen: BuildGameSettings(); break;
             case WizardSettings: BuildWizardSettings(); break;
         }
@@ -57,12 +57,15 @@ public sealed partial class MainWindow
     // filled again when it is done, and a newer check replaces an older one still running)
     ConflictCheck? _conflicts;
     int _healthRun;
-    bool _healthChecking, _savesRecovered;
+    bool _healthChecking, _healthAgain, _savesRecovered;
     Task _healthDone = Task.CompletedTask;
     // (the task ends when this check's result is in _health; Play awaits it, the rest let it run)
     Task CheckHealth()
     {
         if (_game is not { } g || _state is not { } s) { SetHealth([]); return Task.CompletedTask; }
+        // (one check at a time: quick clicks through the screens asked for a full one each; the one running is followed by one more)
+        if (_healthChecking && _healthDone is { IsCompleted: false } running) { _healthAgain = true; return running; }
+        _healthAgain = false;
         var run = ++_healthRun;
         var done = new TaskCompletionSource();
         _healthDone = done.Task;
@@ -92,15 +95,27 @@ public sealed partial class MainWindow
                 {
                     if (run != _healthRun) return;
                     _healthChecking = false;
+                    // (asked again while it ran: the files changed since it started, so its result is stale; the next one sets it)
+                    if (_healthAgain) return;
                     if (read is not null && !_modsLoaded) _mods = read; // (for Show in Mods; the Mods screen still reads its own)
                     SetHealth(t.Result ?? _healthAll); // (a check that failed keeps the last findings: an empty list would read "Every check passed")
                     _checked = DateTime.Now;
+                    if (t.Result is not null)
+                    {
+                        _fullChecked = true;
+                        if (_settings.HealthLevel != LevelNow) { _settings.HealthLevel = LevelNow; _settings.Save(); }
+                    }
                     // (only the screens that show health are built again: Mods and the Gallery keep what the player is doing)
                     // (Worlds, What's new and Settings show none: rebuilt, they would close an open list or cut a slider's drag)
                     if (_step is Home or HealthScreen or SavesScreen) RefreshLauncher();
-                    else HealthBadge.Visibility = _game is not null && _healthState != HealthState.Ready ? Visibility.Visible : Visibility.Collapsed;
+                    else HealthBadgeNow();
                 }
-                finally { done.TrySetResult(); }
+                finally
+                {
+                    // (the next check is started before this one says it is done: HealthReady then waits for it, not for a stale result)
+                    if (_healthAgain) _ = CheckHealth();
+                    done.TrySetResult();
+                }
             })) done.TrySetResult();
         });
         return done.Task;
@@ -125,8 +140,11 @@ public sealed partial class MainWindow
 
     // how much needs attention, for the crystal's colour: nothing is 0, a blocked game 1; warnings fill the way between
     // (1 or 2 small ones a yellow-green, about 4 yellow, 8 or more orange)
-    double HealthLevel => _healthState == HealthState.Blocked ? 1
-        : _health.Count(i => i.Finding.Severity != Severity.Info) is var n && n == 0 ? 0 : Math.Min(0.8, 0.15 + n * 0.08);
+    // (at start the quick list, without the mod conflicts, shows first: until the full check is done the colour is the last full
+    // check's, so the crystal does not change colour a few seconds after the launcher opens)
+    double HealthLevel => _healthState == HealthState.Blocked ? 1 : !_fullChecked && _settings.HealthLevel is { } last ? last : LevelNow;
+    double LevelNow => _health.Count(i => i.Finding.Severity != Severity.Info) is var n && n == 0 ? 0 : Math.Min(0.8, 0.15 + n * 0.08);
+    bool _fullChecked;
 
     // the crystal's colour, at an alpha (0 to 255)
     Windows.UI.Color StateTint(byte alpha)
@@ -185,9 +203,12 @@ public sealed partial class MainWindow
     // without that choice.
     async Task PlayAsync(string? save, bool update = false)
     {
-        if (_game is not { } g || _busy) return;
-        // (a session still open: the game closed and its watch is waiting to see whether it restarts on its own)
-        if (_running || _session is not null || Games.IsRunning()) { await Message(T("The Sims 3 is already running"), T("Switch to the game, or close it and press Play again.")); return; }
+        if (_game is not { } g || _busy || _starting) return;
+        // (the game closed and its watch is still seeing whether it restarts on its own, about 20 s: wait for it)
+        for (int i = 0; i < 50 && !Playing && _session is not null; i++) await Task.Delay(500);
+        if (Playing || _session is not null) { await Message(T("The Sims 3 is already running"), T("Switch to the game, or close it and press Play again.")); return; }
+        // (the game closed, but its launcher or the RTX Remix bridge is still open)
+        if (Games.IsRunning()) { await Message(T("Close The Sims 3 to continue"), T("The game, its launcher and the RTX Remix bridge have to be closed while files change.")); return; }
         if (_starting) return; // (a second press while the first is still checking Health)
         _starting = true;
         try { await StartChecked(g, save, update); }
@@ -210,6 +231,7 @@ public sealed partial class MainWindow
 
     async Task StartChecked(Game g, string? save, bool update)
     {
+        await KitAskFirst(g);
         if (update && WelcomeUpdates() is { Count: > 0 } pending && await UpdatesFirst(pending) is var go && go != true)
         {
             if (go is null) return; // (Cancel)
@@ -259,6 +281,7 @@ public sealed partial class MainWindow
             if (r == ContentDialogResult.Primary) { Show(HealthScreen); return; }
             if (r != ContentDialogResult.Secondary) return;
         }
+        if (!await ExperienceFirst(save)) return;
         await StartGameAsync(g, save);
     }
 
@@ -271,16 +294,24 @@ public sealed partial class MainWindow
     async Task StartGameAsync(Game g, string? save)
     {
         Process p;
-        await BackupsBeforePlay();
+        if (!await BackupsBeforePlay()) return;
         PlayPendingOptions(g);
+        if (!await ExperienceApply()) return;
         MenuTheme(g);
         // (the EA app copy waits for the EA app to start it: busy meanwhile, so no install starts under it)
         _busy = true;
-        var apexVersion = _state?.ApexVersion;
-        try { p = await Task.Run(() => Launch.Start(g, save, apexVersion)); }
-        catch (Exception e) { _busy = false; App.Log(e); await Message(T("The game did not start"), ErrorText(e)); return; }
+        // (the direct EA app start needs Apex Radiance loaded before the game reads its arguments: the wininet.dll loader
+        // the launcher installs loads it that early; another loader may load it too late, and the save would start paused)
+        var apexVersion = Scan.Loaders(g.Bin).Contains("wininet.dll", StringComparer.OrdinalIgnoreCase) ? _state?.ApexVersion : null;
+        var id = Launch.NewSessionId();
+        App.Event("Play", $"session {id}, {g.Edition} copy, {(save is null ? "no save chosen" : "save " + save)}, Apex Radiance {_state?.ApexVersion ?? "not installed"}");
+        var docs = Docs;
+        _ = Task.Run(() => SendLogsMods.Write(Paths.Data, docs, SendLogsMods.AtPlay)); // (the mods this session starts with, for Send logs after a crash)
+        try { p = await Task.Run(() => Launch.Start(g, save, apexVersion, id, docs.Length > 0 ? Launch.BridgeLogDir(docs) : null)); }
+        catch (Exception e) { _busy = false; App.Event("Play", $"session {id} did not start: {e.Message}"); App.Log(e); ExperienceAfter(); await Message(T("The game did not start"), ErrorText(e)); return; }
         _busy = false;
-        var session = _session = new Session(p, Docs);
+        var session = _session = new Session(p, Docs, id);
+        App.Event("Play", $"session {id} started, pid {session.Pid}");
         _running = true;
         if (_settings.HideWhilePlaying) { TrayShow(T("Apex Launcher · The Sims 3 is running")); AppWindow.Hide(); }
         RefreshAll();
@@ -289,10 +320,15 @@ public sealed partial class MainWindow
             _tray?.Show(T("The Sims 3 · {0} · {1} MB", Duration(s.Played), s.MemoryBytes >> 20));
             if (_step == Home && Environment.TickCount64 % 30000 < 5000) BuildHome(); // (the playing time on Home, now and then)
         }));
+        App.Event("Play", $"session {id} ended: {info.End}, exit code 0x{info.ExitCode:X8}, played {(int)info.Played.TotalHours}:{info.Played:mm\\:ss}, memory peak {info.PeakBytes >> 20} MB");
         // (kept for Health's last sessions, and for Mods' "new since last play")
-        try { SessionHistory.Add(info); ModViewPrefs.LastPlay = info.Started + info.Played; } catch (Exception e) { App.Log(e); }
+        // (off the window's thread: a normal end deletes the cache copy, which can take a while)
+        try { await Task.Run(() => SessionHistory.Add(info, docs)); ModViewPrefs.LastPlay = info.Started + info.Played; } catch (Exception e) { App.Log(e); }
+        KitSession(info.Started);
         _session = null;
         _running = Games.IsRunning();
+        _gameOpen = _running && GameOpenNow();
+        ExperienceAfter();
         PlayPendingOptions(g);
         AppWindow.Show();
         Activate();
@@ -306,7 +342,13 @@ public sealed partial class MainWindow
             var again = await Confirm(low ? T("You saved and quit with memory running low") : T("The game closed unexpectedly"),
                 low ? T("Starting again frees the memory. The game opens where you saved.") : T("Your last save is safe. You can open it again and go on from there."),
                 T("Open this save again"));
-            if (again && Saves.Newest(Docs) is { } last) await StartGameAsync(g, last.Name);
+            // (the save played, unless the player saved another one during the session; with its own experience again)
+            var reopen = Saves.Newest(Docs) is { } last && (save is null || last.LastPlayed >= info.Started) ? last.Name : save;
+            if (again && reopen is not null)
+            {
+                _xpPlay = SaveExperiences.Of(reopen) is { Empty: false, Off: false } x ? (reopen, null, x) : null;
+                await StartGameAsync(g, reopen);
+            }
         }
     }
 
@@ -360,6 +402,7 @@ public sealed partial class MainWindow
         AppWindow.Hide();
         try { await _maintenance.WaitForExitAsync(); } catch (Exception e) { App.Log(e); }
         _maintenance = null;
+        _settings.BetaNewsSeen = LauncherSettings.Load().BetaNewsSeen; // (a beta's news read there)
         AppWindow.Show();
         Activate();
         _defaultsFor = null;
@@ -763,6 +806,26 @@ public sealed partial class MainWindow
 
     // ---------- Settings ----------
 
+    // Settings' Backups: everything the launcher keeps aside, to another folder
+    async Task MoveBackupsRoot()
+    {
+        if (_busy || _running) { await Message(T("The launcher is applying changes"), T("Wait until it finishes, then try again.")); return; }
+        if (await new Microsoft.Windows.Storage.Pickers.FolderPicker(AppWindow.Id).PickSingleFolderAsync() is not { } f) return;
+        var games = _games.Select(x => Scan.DocumentsFor(x.Game)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        try
+        {
+            // (held like mod work: closing the window or a newer copy must not cut the move in half)
+            var left = await ModWork(() => Backups.MoveRoot(Backups.Target(f.Path), games));
+            _settings.BackupsDir = LauncherSettings.Load().BackupsDir; // (Settings saves its own copy later)
+            ModMerge.ForgetAll(); // (the merges' records and the mods list name the old folder)
+            _modsLoaded = false;
+            _savesSig = ""; // (and so do the backups the Saves screen has read)
+            if (left.Count > 0) await Message(T("Some files stayed in the old folder"), T("{0} files are in use or already there. They are still in {1}.", left.Count, Path.GetDirectoryName(left[0]) ?? ""));
+        }
+        catch (Exception e) { App.Log(e); await Message(T("The backups were not moved"), ErrorText(e)); }
+        BuildSettings();
+    }
+
     void BuildSettings()
     {
         var host = ScreenSettings;
@@ -777,6 +840,9 @@ public sealed partial class MainWindow
         host.Children.Add(Section(T("Updates")));
         host.Children.Add(Toggle("wand-sparkles", T("Install updates when I press Play"), T("The game starts once they are installed"), _settings.InstallUpdatesOnPlay,
             on => { _settings.InstallUpdatesOnPlay = on; _settings.Save(); }));
+        // (back to stable: the beta stays until a stable release is newer, never a downgrade)
+        host.Children.Add(Toggle("flask-conical", T("Beta versions of Apex Radiance"), T("Get new versions early. They may have bugs."), _settings.ApexBeta,
+            on => { _settings.ApexBeta = on; _settings.Save(); _ = LoadReleasesAsync(); }));
         host.Children.Add(Section(T("Appearance")));
         host.Children.Add(ThemeCard());
         string[] modes = ["system", "dark", "light"];
@@ -819,10 +885,15 @@ public sealed partial class MainWindow
         host.Children.Add(Section(T("General")));
         host.Children.Add(Toggle("power", T("Start with Windows"), T("Opens quietly in the notification area"), LauncherInstall.RunsAtStartup(),
             on => LauncherInstall.SetRunAtStartup(Paths.InstalledExe, on), enabled: installed));
+        host.Children.Add(Toggle("puzzle", T("Open mod files with Apex Launcher"), T(".package and .sims3pack files may take its icon"), _settings.OpenModFiles,
+            on => { _settings.OpenModFiles = on; _settings.Save(); LauncherInstall.SetOpenWith(Paths.InstalledExe, on); }, enabled: installed));
         Button? change = null;
         change = Button(T("Change"), () => OnLanguage(change!, new RoutedEventArgs()));
         host.Children.Add(Row("languages", T("Language"), Languages.First(l => l.Code == Lang).Name, change));
         host.Children.Add(Row("folder", T("Game folder"), _game?.Root ?? T("No game chosen"), Id(Button(T("Change"), () => Show(GameStep)), "SettingsGame")));
+        var backups = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Design.Space.X2,
+            Children = { Button(T("Open"), () => OpenFolder(Backups.Root)), Id(Button(T("Change"), () => Safe(MoveBackupsRoot())), "SettingsBackups") } };
+        host.Children.Add(Row("archive", T("Backups"), Backups.Root, backups));
         host.Children.Add(Row("file-down", T("Logs"), T("Attach them when you ask for help"), Button(T("Open log folder"), () => OpenFolder(App.LogDir))));
         host.Children.Add(Row("wrench", T("Repair or remove"), T("Repair the game, remove a component or go back to a restore point"), Id(Button(T("Open"), () => Show(Manage)), "SettingsManage")));
         host.Children.Add(InstallModeRow());
@@ -908,7 +979,14 @@ public sealed partial class MainWindow
         _busy = true;
         var keepSettings = keep.IsChecked == true;
         // (from Installed apps a launcher can still be open, in the tray too: it closes first, or its exe and folder stay)
-        if (fromWindows) await Task.Run(CloseOtherCopies);
+        // (one busy with a restore or a clean does not close: uninstalling under it would leave that change half done)
+        if (fromWindows && !await Task.Run(CloseOtherCopies))
+        {
+            _busy = false;
+            await Message(T("Apex Launcher is still open"), T("Another Apex Launcher window didn't close. Let it finish what it is doing or close it, then uninstall again."));
+            Application.Current.Exit();
+            return;
+        }
         var left = new List<string>();
         try
         {
@@ -962,12 +1040,19 @@ public sealed partial class MainWindow
         Application.Current.Exit();
     }
 
-    static void CloseOtherCopies()
+    // true when none is left open
+    static bool CloseOtherCopies()
     {
         try { if (EventWaitHandle.TryOpenExisting(@"Local\ApexLauncher.Replace", out var close)) using (close) close.Set(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { App.Log(e); }
-        foreach (var p in System.Diagnostics.Process.GetProcessesByName("ApexLauncher").Where(p => p.Id != Environment.ProcessId))
+        // (only this Windows session's: the event reaches no other, and another user's copy runs from that user's own install)
+        var session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        List<System.Diagnostics.Process> Others() => [.. System.Diagnostics.Process.GetProcessesByName("ApexLauncher").Where(p => p.Id != Environment.ProcessId && p.SessionId == session)];
+        foreach (var p in Others())
             try { using (p) p.WaitForExit(10000); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        var left = Others();
+        foreach (var p in left) p.Dispose();
+        return left.Count == 0;
     }
 
     // What Play puts in first, each with its versions and the first line of its notes: update and play, play as it is, or

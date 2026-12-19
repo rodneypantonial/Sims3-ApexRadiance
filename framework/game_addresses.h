@@ -225,6 +225,9 @@ enum class Id : uint16_t {
     LotDetailRequest,          // FUN_00ac20e0: applies Detailed View on/off to one lot
     // ---- Lot visibility override (features/lot_visibility_override.cpp; group "LotVisibilityOverride") ----
     LotVisibilityCameraBiasJZ, // JZ in the lot visibility/distance camera-bias metric; 0x74 -> 0xEB
+    // ---- Clouded lot skip (features/lot_clouded_skip.cpp; group "LotCloudedSkip") ----
+    LotMetricCall,             // 0x00C6C5D7 in FUN_00c6c290: call FUN_00c62d80, the lot metric (its only caller)
+    LotMetric,                 // FUN_00c62d80 thiscall(worldManager; point*, lot, float* raw), ret 0xC, ranked value in st0
     // ---- Local terrain relight (features/terrain_chunk_relight.cpp; optional part of Night Lights: without them lamp
     //      changes keep the full terrain rebuild) ----
     WorldManagerPtr,          // the WorldManager global 0x011ECBC4 (FUN_00c6cf80 stores the manager there at 0x00C6D0CC)
@@ -387,6 +390,8 @@ enum class Id : uint16_t {
     StblClear,          // FUN_0059af00 thiscall(service): releases every table and node of the list
     StblAdd,            // FUN_0059b190 thiscall(service; ResourceKey*), ret 4: loads one table into its node (adds the node first)
     StblRebuild,        // FUN_0059bde0 thiscall(service): the list from every database's STBL keys (start, locale change)
+    // ---- Crash report (framework/crash_report.cpp) ----
+    MonoInterpTls,      // dword 0x011F4160: TLS index of the Mono interpreter's ThreadContext (set by TlsAlloc at 0x00E5A6AC)
     Count
 };
 

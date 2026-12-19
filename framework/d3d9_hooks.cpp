@@ -1,4 +1,5 @@
 #include "d3d9_hooks.h"
+#include "d3d9_extra_hooks.h"
 #include "apex_log.h"
 #include "build_flavor.h"
 #include "hook_chain.h"
@@ -7,6 +8,7 @@
 #include "hook_guard.h"
 #include "perf_toggles.h"
 #include "apex_memory.h"
+#include "crash_report.h"
 #include <detours/detours.h>
 #include <intrin.h>
 #include <algorithm>
@@ -642,6 +644,7 @@ inline void TakeBoundDevice(IDirect3DDevice9* d) {
 }
 
 HRESULT STDMETHODCALLTYPE H_DrawIndexedPrimitive(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mv, UINT nv, UINT si, UINT pc) {
+    if (ExtraHooks::GameDrawSkipped(_ReturnAddress())) return D3D_OK; // (an input it set was no live object: refused in ExtraHooks)
     HRESULT hr = S_OK;
     if (!Run(g_dip, d, hr, t, bv, mv, nv, si, pc)) return hr;
     FlushDeferredShaders(d); // (the draw that reaches the device: the game's pair, unless a fix took the kept one)
@@ -650,6 +653,7 @@ HRESULT STDMETHODCALLTYPE H_DrawIndexedPrimitive(IDirect3DDevice9* d, D3DPRIMITI
     return o_dip(d, t, bv, mv, nv, si, pc);
 }
 HRESULT STDMETHODCALLTYPE H_DrawPrimitive(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT sv, UINT pc) {
+    if (ExtraHooks::GameDrawSkipped(_ReturnAddress())) return D3D_OK; // (an input it set was no live object: refused in ExtraHooks)
     HRESULT hr = S_OK;
     if (!Run(g_dp, d, hr, t, sv, pc)) return hr;
     FlushDeferredShaders(d);
@@ -683,6 +687,7 @@ HRESULT STDMETHODCALLTYPE H_SetVertexShader(IDirect3DDevice9* d, IDirect3DVertex
 }
 HRESULT STDMETHODCALLTYPE H_SetTexture(IDirect3DDevice9* d, DWORD st, IDirect3DBaseTexture9* t) {
     CountCall(kCallSetTexture);
+    if (t && !CrashReport::PlausibleObject(t)) CrashReport::NoteBadObject("texture", t, st, _ReturnAddress()); // (logged, then as before)
     HRESULT hr = S_OK;
     if (!Run(g_stex, d, hr, st, t)) return hr; // (a callback that skipped it and set one itself did so through CallOriginal*: followed there)
     hr = o_stex(d, st, t);

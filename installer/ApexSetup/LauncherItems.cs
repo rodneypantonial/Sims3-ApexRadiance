@@ -21,7 +21,9 @@ public sealed class ModRow : INotifyPropertyChanged
     // of the mods inside a merge, how many the list holds a newer version of
     public int NewVersions { get; set; }
     // a merge: how many mods it holds (the row says so, and shows as a merge)
-    public int Inside { get; set; }
+    public int Inside => InsideNames.Count;
+    // and their names, so a search finds the merge that holds a mod
+    public IReadOnlyList<string> InsideNames { get; set; } = [];
 
     public string Name => File.FileType == "package" ? System.IO.Path.GetFileNameWithoutExtension(File.Name) : File.Name;
     public string FullName => File.Name + "\n" + Place(File);
@@ -37,7 +39,8 @@ public sealed class ModRow : INotifyPropertyChanged
     public Brush TileBrush => App.Brush("ApexTileBrush");
     public static bool ShowPlace = true;
     public string Sub => NewVersions == 0 ? Line : (NewVersions == 1 ? T("1 new version") : T("{0} new versions", NewVersions)) + (Line.Length > 0 ? " · " + Line : "");
-    string Line => Findings.Count > 0 ? Findings[0]
+    // (the count first: a long finding is cut at the end)
+    string Line => Findings.Count > 0 ? (Findings.Count > 1 ? $"+{Findings.Count - 1} · " : "") + Findings[0]
         : DuplicateOf is { } d ? T("Same as {0}", d)
         : ModNotes.Get(File.Rel)?.Notes is { Length: > 0 } n ? n.Split('\n')[0]
         : string.Join(" · ", new[] { ShowPlace ? Place(File) : "", Inside > 0 ? T("{0} mods inside", Inside) : "" }.Where(x => x.Length > 0));
@@ -72,7 +75,7 @@ public sealed class ModRow : INotifyPropertyChanged
     public static GridLength SizeColumn { get; set; } = new(80);
 
     // the screen's handler: switch the file and return the moved file, or null when it stayed (the reason shown there)
-    public static Func<ModRow, bool, ModFile?>? Toggle;
+    public static Func<ModRow, bool, Task>? Toggle;
 
     public ModRow(ModFile f, IReadOnlyList<string> findings)
     {
@@ -147,11 +150,11 @@ public sealed class ModRow : INotifyPropertyChanged
     // notes, tags, findings or the New mark changed
     public void Refresh() => Changed(nameof(Sub), nameof(SubVisible), nameof(SubBrush), nameof(LookVisible), nameof(TagPills), nameof(TagsVisible), nameof(NewVisible), nameof(Kind), nameof(KindIcon), nameof(SizeBrush), nameof(GlyphBrush), nameof(TileBrush));
 
-    public void OnToggled(object sender, RoutedEventArgs e)
+    public async void OnToggled(object sender, RoutedEventArgs e)
     {
         if (sender is not Microsoft.UI.Xaml.Controls.ToggleSwitch t || t.IsOn == File.Enabled) return; // (the binding setting it back)
-        if (Toggle?.Invoke(this, t.IsOn) is { } moved) Update(moved);
-        else Changed(nameof(IsOn));
+        if (Toggle is { } toggle) await toggle(this, t.IsOn);
+        Changed(nameof(IsOn)); // (moved or not, the switch shows where the file is)
     }
 
     // (the name a screen reader and UI tests read for the list item)

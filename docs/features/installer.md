@@ -11,7 +11,7 @@ without Apex Radiance gets the same steps as one card, the first install. It is 
 
 | | |
 |---|---|
-| Availability | Released in 3.1.1; `ApexRadianceSetup.exe` is a release asset. Setup's own update: Released in 3.1.4 (Setup 1.1.0). Modernization from the newest release with the game's build, a moved EA app game: Released in 3.1.5 (Setup 1.1.1). Installs from the manual-install zip (the release's two files): Released in 3.1.6 (Setup 1.1.2). DXVK and the bridge offered only when the graphics driver has the extensions DXVK needs, MonoPatcher no longer offered (offered again from 4.1.1): Released in 3.2.1 (Setup 1.1.3). The restart host as an experimental component, off by default: Released in 4.0.0 (Setup 1.1.5). The RTX Remix bridge as the default renderer of a first install: Released in 4.0.1 (Setup 1.1.7). NVIDIA Smooth Motion switch: Released in 4.0.3 (Setup 1.2.0). Sims 3 Modernization's experimental channel: Unreleased. The restart host on by default in a new install, no longer experimental: Released in 4.1.0. Apex Launcher 2.0: Released in 4.1.0. Apex Launcher 2.3: Released in 4.1.1 ([Apex Launcher](launcher/README.md)) |
+| Availability | Released in 3.1.1; `ApexRadianceSetup.exe` is a release asset. Setup's own update: Released in 3.1.4 (Setup 1.1.0). Modernization from the newest release with the game's build, a moved EA app game: Released in 3.1.5 (Setup 1.1.1). Installs from the manual-install zip (the release's two files): Released in 3.1.6 (Setup 1.1.2). DXVK and the bridge offered only when the graphics driver has the extensions DXVK needs, MonoPatcher no longer offered (offered again from 4.1.1): Released in 3.2.1 (Setup 1.1.3). The restart host as an experimental component, off by default: Released in 4.0.0 (Setup 1.1.5). The RTX Remix bridge as the default renderer of a first install: Released in 4.0.1 (Setup 1.1.7). NVIDIA Smooth Motion switch: Released in 4.0.3 (Setup 1.2.0). Sims 3 Modernization's experimental channel: Unreleased. The restart host on by default in a new install, no longer experimental: Released in 4.1.0. Apex Launcher 2.0: Released in 4.1.0. Apex Launcher 2.3: Released in 4.1.1 ([Apex Launcher](launcher/README.md)). MonoPatcher's and Sims 3 Modernization's packages never placed twice in Mods: Released in 4.3.6. The Modernization channel switch that always says what happens: Released in 4.3.7. A Modernization update merges its new `ts3native.ini` settings into the player's: Released in 4.3.14 (Apex Launcher 2.5.20) |
 | Default | Optional, a separate download |
 | Menu | Apex Launcher > Components (*Repair or remove* from Settings); the first-install card |
 | Configuration | `Game\Bin\Apex Radiance backup\setup.json` (what is installed, the versions, Sims 3 Modernization's channel `ModernizationChannel`); restore points in `Game\Bin\Apex Radiance backup\restore`; the launcher's own files in `%LOCALAPPDATA%\Apex Launcher` ([data folders and files](launcher/data-and-files.md)) |
@@ -45,6 +45,16 @@ The launcher finds the game, compares what is installed with the player's choice
    latest release. Switching an installed component off removes it.
 4. **Backups.** Every file the launcher replaces is moved to `Game\Bin\Apex Radiance backup` with `.bak` appended, so no
    loader reads it. `setup.json` in that folder records what the launcher installed.
+   **Packages in Mods** (MonoPatcher's `ld_MonoPatcher.package`, Sims 3 Modernization's `ts3fixes.package`) are never
+   placed where the game would load them twice (`Engine.ModsCopy`): install, repair and update first look for the
+   package wherever `Resource.cfg` loads it (copies the game does not load, in the switched-off folder or kept by a
+   merge never count). The launcher's copy moved to another folder in Mods is found again, by the SHA-256 recorded when
+   it was placed or by the release's bytes; `setup.json` follows it (so the uninstall removes it there) and an older
+   build is updated where it is. A copy with the release's bytes the launcher did not place is the player's: the
+   launcher's own copy goes, the player's is used instead, never taken over and kept on uninstall, and later releases
+   update it where it is. Two records of the launcher's package end as one copy, and MonoPatcher's own folder never
+   counts as the player's copy. Another build of the player's is not a copy: the launcher's goes in, and Health's
+   duplicate script warning says which to keep. Without `Resource.cfg` the package goes to its usual place.
 5. **Compatibility fixes.** At the end of every install, or with *Fix settings* on the Components step, the launcher runs the checks of the game's
    Settings > Compatibility page before the game starts and fixes what it can (a second ASI loader or Apex copy, a
    wrong `client.targetProcess`, a missing `Resource.cfg`); the rest is reported with a link.
@@ -197,8 +207,13 @@ Choices on the Components screen. They are pending changes until *Apply*. The la
   `Sims3LauncherW.exe`), the restart host (`ts3wrap.exe`) or `NvRemixBridge.exe` runs.
 - Sims 3 Modernization has a channel under its switch: *Stable* (default) or *Experimental*, test builds published as
   GitHub prereleases tagged `vX.Y.Z-exp.YYYYMMDD`. Experimental takes the newest of them with the game's build
-  (`Engine.PickModernization`) and falls back to stable when there is none (the EA app for now); the log names the
-  release and channel. The choice is kept in `setup.json`. An update within a channel keeps `ts3native.ini`; a channel
+  (`Engine.PickModernization`); on an edition with no experimental build (the EA app for now) *Experimental* is off in
+  the menu, which says why. Changing the channel always shows *Apply*: when the experimental builds were not listed at
+  start, choosing *Experimental* lists them again. The log names the release and channel. The choice is kept in `setup.json`. An update within a channel merges the release's `ts3native.ini` into the player's (`IniMerge`):
+  new sections and keys are added with their comments, a value still equal to the previous release's is set to the new
+  default, a key the release dropped goes only when unchanged, and every other value the player set is kept. The
+  release's own copy is kept as `ts3native.ini.shipped` to tell those apart (the first update after this change only adds
+  missing keys), and the file as it was as `ts3native.ini.bak`. A channel
   change copies it to `ts3native.ini.<left channel>.bak` (`stable` or `experimental`, the last one kept) next to itself
   and writes the channel's own, since the switches differ between channels. When the release listing fails, the
   experimental channel shows no update and no channel change. Same-day builds (`-exp.YYYYMMDD.N`) count as newer by

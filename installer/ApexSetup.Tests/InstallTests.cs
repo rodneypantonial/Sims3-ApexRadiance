@@ -103,6 +103,15 @@ static class InstallTests
             check(LauncherInstall.FirstStep(oldSetup, false) == StartStep.HandToInstalled, "install: the downloaded copy started again hands over to the installed one");
             check(DataKept(), "install: settings and mod notes kept");
 
+            // 3b. a desktop shortcut the player deleted stays deleted at the next starts (as App's start registers) and moves
+            File.Delete(LauncherInstall.DesktopLink);
+            LauncherInstall.Register(Paths.InstalledExe, "9.9.9", File.Exists(LauncherInstall.DesktopLink));
+            var keptAway = !File.Exists(LauncherInstall.DesktopLink) && File.Exists(LauncherInstall.StartMenuLink);
+            LauncherInstall.Install(Paths.InstalledExe, null, Start, Path.Combine(root, "MovedInstall"));
+            keptAway &= !File.Exists(LauncherInstall.DesktopLink) && File.Exists(LauncherInstall.StartMenuLink);
+            LauncherInstall.Install(Paths.InstalledExe, null, Start, Paths.DefaultInstallDir);
+            check(keptAway && !File.Exists(LauncherInstall.DesktopLink), "a deleted desktop shortcut is not made again by a start or a move; the Start menu one is");
+
             // 4. installed -> portable in a folder of the player's: copied, marked, traces gone, install folder removed
             LauncherInstall.SetRunAtStartup(Paths.InstalledExe, true);
             started.Clear();
@@ -211,8 +220,39 @@ static class InstallTests
             Uninstall.Launcher(p2);
             check(NoTraces() && Gone(p2, LauncherInstall.MarkerOf(p2), Paths.Data) && Directory.Exists(Path.Combine(root, "Port2")) && DocsIntact(),
                 "uninstall (portable): exe, marker and data gone, its folder stays; saves and mods kept");
+            var p3 = LauncherInstall.MakePortable(NewExe(Path.Combine(root, "Port3")), null, null, Start);
+            Data();
+            new LauncherSettings { FixWithoutAsking = true, BackupsDir = Path.Combine(root, "My backups") }.Save();
+            BackupChoices.Change(c => c.SetFolder(Path.Combine(root, "Docs"), Path.Combine(root, "Save zips")));
+            Uninstall.Launcher(p3);
+            check(Gone(p3, Path.Combine(Paths.Data, "mod-notes.json")) && LauncherSettings.Load() is { FixWithoutAsking: false } s3 && s3.BackupsDir == Path.Combine(root, "My backups")
+                  && BackupChoices.Load().FolderOf(Path.Combine(root, "Docs")) == Path.Combine(root, "Save zips"),
+                "uninstall: where the backups are stays known when the rest of the launcher's data goes, so a later install finds them");
             using (var k = Registry.CurrentUser.OpenSubKey(LauncherInstall.RegistryBase + @"\Uninstall\ApexLauncher"))
                 check(k is null, "uninstall: no Installed apps key left");
+            // a Backups folder chosen inside the launcher's data or its install folder: the uninstall leaves it, with the save
+            // zips and the saves kept out of the game in it
+            var pinned = Backups.Pinned;
+            try
+            {
+                // (and a game's save-backup folder chosen there, the Backups folder elsewhere)
+                foreach (var (inside, where, own) in new[] { (Path.Combine(Paths.Data, "Apex Launcher backups"), "data", false), (Path.Combine(Paths.DefaultInstallDir, "Apex Launcher backups"), "install folder", false),
+                             (Path.Combine(Paths.Data, "My save zips"), "data", true), (Path.Combine(Paths.DefaultInstallDir, "My save zips"), "install folder", true) })
+                {
+                    LauncherInstall.Install(NewExe(Path.Combine(root, "Again " + where + own)), null, Start);
+                    Data();
+                    Backups.Pinned = own ? Path.Combine(root, "Backups elsewhere") : inside;
+                    if (own) BackupChoices.Change(c => c.SetFolder(Path.Combine(root, "Docs"), inside));
+                    var zip = own ? Path.Combine(inside, "Town 2026-12-04 10-00-00.zip") : Path.Combine(inside, "The Sims 3", Backups.SaveBackups, "Town 2026-12-04 10-00-00.zip");
+                    var kept = own ? zip : Path.Combine(inside, "The Sims 3", Backups.SavesKept, "Farm.sims3", "Meta.data");
+                    foreach (var f in new[] { zip, kept }) { Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, "the only copy"); }
+                    Uninstall.Launcher(Paths.InstalledExe);
+                    // (the install folder's own rd waits for the folder the backups keep, so the data goes later there)
+                    check(Gone(Paths.InstalledExe, where == "data" ? Path.Combine(Paths.Data, "mod-notes.json") : Paths.InstalledExe) && File.ReadAllText(zip) == "the only copy" && File.ReadAllText(kept) == "the only copy" && DocsIntact(),
+                        $"uninstall: a {(own ? "save-backup" : "Backups")} folder inside the launcher's {where} stays, with every save zip and kept-out save");
+                }
+            }
+            finally { Backups.Pinned = pinned; }
         }
         finally
         {

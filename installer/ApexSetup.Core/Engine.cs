@@ -22,6 +22,9 @@ public sealed class ManifestFile
     public string Component { get; set; } = "";
     public string Path { get; set; } = "";
     public string? Backup { get; set; } // the file Setup moved aside, restored on removal
+    // a package's SHA-256 as placed: the launcher's copy found again after the player moved it in Mods (ModsCopy)
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Sha256 { get; set; }
 }
 
 // What Setup put where, kept in Game\Bin\Apex Radiance backup\setup.json next to the backups.
@@ -33,6 +36,9 @@ public sealed class Manifest
     // Sims 3 Modernization's channel the player chose: "experimental", or null for stable (left out of the file when null)
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? ModernizationChannel { get; set; }
+    // a package of the player's in Mods with a launcher release's bytes, by file name: that release's SHA-256 (ModsCopy keeps it current)
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? PlayerCopies { get; set; }
     [System.Text.Json.Serialization.JsonIgnore] public string Bin { get; private set; } = "";
 
     public static string DirOf(string bin) => System.IO.Path.Combine(bin, "Apex Radiance backup");
@@ -408,6 +414,12 @@ public static class Engine
 
     // a file a scan removed, blocked (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED) or emptied as Setup downloaded or placed it: the
     // player's words, with the file names and the folder it was in (%TEMP%\ApexRadianceSetup for a download, Game\Bin for a copy)
+    // A library of the launcher itself missing ("System.IO.Compression.ZipFile, Version=8.0.0.0, ..."): not a downloaded
+    // file and not the antivirus, but the folder .NET unpacked the launcher into, emptied by a disk cleaner (RuntimeFiles
+    // starts the launcher again unpacked whole when it opens)
+    public static bool OwnLibrary(FileNotFoundException e) => e.FileName?.Contains("Version=", StringComparison.Ordinal) == true;
+    public static SetupException LauncherDamaged(FileNotFoundException e) =>
+        new("A part of Apex Launcher is missing ({0}). Close the launcher and open it again: it repairs itself.", e.FileName?.Split(',')[0] ?? "");
     public static SetupException Antivirus(string? file, string folder) =>
         new("Your antivirus removed or blocked {0}. Add an exception for {1} and open the launcher again.",
             Path.GetFileName(file ?? "") is { Length: > 0 } n && !n.Contains(", ") ? n : file ?? "", folder);
@@ -497,6 +509,7 @@ public static class Engine
             // (downloaded, then gone or blocked: a scan took it; the Performance Patch archive is the player's own file)
             catch (FileNotFoundException e) when (list[i] == Components.S3pp)
             { throw new SetupException("The launcher can't find {0}. Download the Sims 3 Performance Patch again, or choose the file you downloaded.", Path.GetFileName(e.FileName ?? "")); }
+            catch (FileNotFoundException e) when (OwnLibrary(e)) { throw LauncherDamaged(e); }
             catch (FileNotFoundException e) { throw Antivirus(e.FileName, GitHubSource.TempRoot); }
             catch (IOException e) when (IsVirusBlock(e)) { throw Antivirus(Components.Name(list[i]), GitHubSource.TempRoot); }
         }
@@ -512,6 +525,8 @@ public static class Engine
             p?.Report(new(0.5 + 0.48 * i / list.Count, "Copying {0}", c));
             try
             {
+                // (a package the game already loads from elsewhere in Mods is not placed a second time)
+                files = files.Select(f => (f.Src, Dest: ModsCopy(m, c, docs, f.Src, f.Dest))).Where(f => f.Dest is not null).Select(f => (f.Src, f.Dest!)).ToList();
                 if (c is Components.Bridge or Components.Dxvk && s.Layer is Layer.Native or Layer.Other && m.OptionsBackup is null && File.Exists(OptionsIni(docs)))
                 {
                     m.OptionsBackup = Path.Combine(Manifest.DirOf(g.Bin), "Options.ini.bak");
@@ -533,6 +548,7 @@ public static class Engine
                         if (channelLeft is not null || !(Path.GetFileName(to).Equals("ts3native.ini", StringComparison.OrdinalIgnoreCase) && File.Exists(to))) sizes[to] = new FileInfo(from).Length;
                         Place(m, c, from, to, own, channelLeft);
                     }
+                    catch (FileNotFoundException e) when (OwnLibrary(e)) { throw LauncherDamaged(e); }
                     catch (FileNotFoundException e) { throw Antivirus(e.FileName ?? from, File.Exists(from) ? g.Bin : GitHubSource.TempRoot); }
                     catch (IOException e) when (IsVirusBlock(e)) { throw Antivirus(Path.GetFileName(to), g.Bin); }
                 }
@@ -589,12 +605,11 @@ public static class Engine
                 if (rel == "d3d9.dll" && layerBefore != (c == Components.Dxvk ? Layer.Dxvk : Layer.Bridge)) continue;
                 if (File.Exists(p) && !m.Files.Any(f => Same(f.Path, p))) Fs.Delete(p);
             }
-            var docsRoot = docs ?? Scan.DocumentsFor(g);
             foreach (var f in m.Files.Where(f => f.Component == c).ToList())
             {
                 // (a file already gone with nothing to put back needs no work wherever it was, as after Documents moved)
                 if (f.Backup is null && !File.Exists(f.Path)) { m.Files.Remove(f); continue; }
-                if (!Within(f.Path, g.Bin, docsRoot) || f.Backup is not null && !Within(f.Backup, Manifest.DirOf(g.Bin)))
+                if (!Within(f.Path, g.Bin, docs) || f.Backup is not null && !Within(f.Backup, Manifest.DirOf(g.Bin)))
                 {
                     Engine.Log(new InvalidOperationException("Manifest entry outside the game left alone: " + f.Path + " <- " + f.Backup));
                     continue;
@@ -656,18 +671,22 @@ public static class Engine
     static void Place(Manifest m, string c, string from, string to, bool own = false, string? channelLeft = null)
     {
         var owned = m.Files.FirstOrDefault(f => Same(f.Path, to));
-        // the player's ts3native.ini holds their feature switches: kept, only a missing one is written; on a channel change
-        // it is copied next to itself as the left channel's copy (one per channel, the last one kept), and the channel's own
-        // ini written
-        if (Path.GetFileName(to).Equals("ts3native.ini", StringComparison.OrdinalIgnoreCase) && File.Exists(to))
+        // the player's ts3native.ini holds their feature switches: on an update the release's ini is merged into it (new keys
+        // added, values the player kept at the shipped default updated: IniMerge); on a channel change it is copied next to
+        // itself as the left channel's copy (one per channel, the last one kept), and the channel's own ini written. The
+        // release's ini is kept as <ini>.shipped for the next update's merge.
+        var ini = Path.GetFileName(to).Equals("ts3native.ini", StringComparison.OrdinalIgnoreCase);
+        if (ini && File.Exists(to))
         {
             if (channelLeft is not null)
             {
                 Fs.Copy(to, $"{to}.{channelLeft}.bak");
                 Fs.Copy(from, to);
             }
+            else IniMerge.Update(to, from);
             if (owned is null) m.Files.Add(new ManifestFile { Component = c, Path = to });
             else owned.Component = c;
+            Shipped(m, c, from, to);
             return;
         }
         string? backup = owned?.Backup;
@@ -683,11 +702,21 @@ public static class Engine
             Fs.Move(to, backup);
         }
         // recorded before the copy: a copy that fails still leaves the backup linked to its file (setup.json is saved in a finally)
-        if (owned is null) m.Files.Add(new ManifestFile { Component = c, Path = to, Backup = backup });
+        if (owned is null) m.Files.Add(owned = new ManifestFile { Component = c, Path = to, Backup = backup });
         else owned.Component = c;
+        if (to.EndsWith(".package", StringComparison.OrdinalIgnoreCase)) owned.Sha256 = Verify.Sha256Of(from);
         Fs.CreateDir(Path.GetDirectoryName(to)!);
         Fs.Copy(from, to);
         Placed(to);
+        if (ini) Shipped(m, c, from, to);
+    }
+
+    // the release's own copy of an ini the player edits, for the next update's merge (removed with the component)
+    static void Shipped(Manifest m, string c, string from, string to)
+    {
+        var p = to + ".shipped";
+        Fs.Copy(from, p);
+        if (!m.Files.Any(f => Same(f.Path, p))) m.Files.Add(new ManifestFile { Component = c, Path = p });
     }
 
     // An older combined build or a second copy of the ASI would load Apex twice.
@@ -719,6 +748,62 @@ public static class Engine
     public const string ResourceCfg = "Priority 500\r\nPackedFile Packages/*.package\r\nPackedFile Packages/*/*.package\r\nPackedFile Packages/*/*/*.package\r\n";
 
     static bool Same(string a, string b) => string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+    // Where a component's file for Mods goes (dest), or null when it is not placed: a package the game loads twice only loads
+    // twice. The launcher's copy the player moved within Mods is found again (the build it placed by the hash recorded, or the
+    // release's bytes) and the record follows it, updated where it is. A copy with the release's bytes the launcher did not
+    // place, or beside the launcher's own, is the player's: the launcher's goes, theirs stays theirs and follows the launcher's
+    // releases where it is. Another build of the player's is no copy of it: the launcher's goes in, and Health says which to
+    // keep. Copies the game does not load never count.
+    static string? ModsCopy(Manifest m, string c, string docs, string src, string dest)
+    {
+        var mods = Path.Combine(docs, "Mods");
+        // (without a Resource.cfg the game loads none of them)
+        if (!Within(dest, mods) || !Directory.Exists(mods) || ModLibrary.LoadedBy(docs) is not { } loaded) return dest;
+        var name = Path.GetFileName(dest);
+        var stem = Path.GetFileNameWithoutExtension(name);
+        // (by name: "ld_MonoPatcher (2).package" too, never some other mod that happens to hold the same bytes)
+        bool Named(string p) => Path.GetFileName(p).StartsWith(stem, StringComparison.OrdinalIgnoreCase) && p.EndsWith(".package", StringComparison.OrdinalIgnoreCase);
+        var entries = m.Files.Where(f => f.Component == c && Within(f.Path, mods) && Named(f.Path)).ToList();
+        var entry = entries.FirstOrDefault(f => File.Exists(f.Path)) ?? entries.FirstOrDefault();
+        // (an older launcher run after a newer one can record the package twice: one record and one copy stay)
+        foreach (var f in entries.Where(f => f != entry)) { Fs.Delete(f.Path); m.Files.Remove(f); }
+        var off = Path.Combine(mods, Mods.DisabledName);
+        // (Remove sweeps MonoPatcher's own folder: what is in it is the launcher's, never the player's copy)
+        var own = c == Components.MonoPatcher ? Path.GetDirectoryName(dest)! : null;
+        var copies = new DirectoryInfo(mods).EnumerateFiles(stem + "*.package", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true })
+            .Where(f => !Same(f.FullName, dest) && !(entry is not null && Same(f.FullName, entry.Path)) && !Within(f.FullName, off)
+                        && !(own is not null && Same(f.DirectoryName!, own)) && !ModMerge.Keeps(docs, f.FullName) && loaded(Path.GetRelativePath(mods, f.FullName))).ToList();
+        bool Is(FileInfo f, string sha) { try { return Verify.Sha256Of(f.FullName).Equals(sha, StringComparison.OrdinalIgnoreCase); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; } }
+        var (want, size) = (Verify.Sha256Of(src), new FileInfo(src).Length);
+        FileInfo? Find(string sha, long len = -1) => copies.FirstOrDefault(f => (len < 0 || f.Length == len) && Is(f, sha));
+        var same = Find(want, size);
+        if (entry is not null && !File.Exists(entry.Path))
+        {
+            var moved = (entry.Sha256 is { } was ? Find(was) : null) ?? same;
+            if (moved is null) { entry.Path = dest; return dest; }
+            entry.Path = moved.FullName;
+            if (moved.Length == size && Is(moved, want)) { entry.Sha256 = want; return null; }
+            // an older build of the launcher's is updated where it is, unless the player keeps the release's own copy too
+            if (same is null) return entry.Path;
+        }
+        if (same is null && m.PlayerCopies?.GetValueOrDefault(name) is { } kept && Find(kept) is { } theirs)
+        {
+            Fs.Copy(src, theirs.FullName);
+            same = theirs;
+        }
+        if (same is null) return entry?.Path ?? dest;
+        // (an older file of the player's the launcher set aside stays in the backup folder: back in Mods it would load beside theirs)
+        if (entry is not null)
+        {
+            Fs.Delete(entry.Path);
+            m.Files.Remove(entry);
+        }
+        // (one an earlier launcher left at its own place without a record)
+        if (File.Exists(dest) && Is(new FileInfo(dest), want)) Fs.Delete(dest);
+        (m.PlayerCopies ??= new())[name] = want;
+        return null;
+    }
 
     // ---------- the restart host's switch: [ui] restart_host in Apex's own settings ----------
 
@@ -947,7 +1032,7 @@ public static class Engine
     {
         string? nv, amd;
         // (a driver that cannot be read is an error on the row, not a silent skip)
-        try { nv = !SmoothMotion.SetupTurnedOn ? null : SmoothMotion.Read() is { Error: { } e } ? e : SmoothMotion.Read() is { On: true } ? SmoothMotion.Set(false) : null; }
+        try { nv = !SmoothMotion.SetupTurnedOn ? null : SmoothMotion.Read() is var now && now is { Error: { } e } ? e : now is { On: true } ? SmoothMotion.Set(false) : null; }
         catch (Exception e) { nv = e.Message; }
         // AFMF is system-wide: off only when Setup turned it on (Afmf.Marker), never a setting the player had on
         try { amd = Afmf.OffIfSetupTurnedOn(); }
@@ -969,6 +1054,7 @@ public static class Engine
     public static string WithRestartHost(string text, bool on)
     {
         var cr = text.Contains("\r\n") ? "\r" : "";
+        if (text.Length > 0 && !text.EndsWith('\n')) text += cr + "\n"; // (as WithFpsLimit: the key added after the last line stays a line of its own)
         var line = "restart_host = " + (on ? "true" : "false");
         var (lines, at, end) = UiTable(text);
         if (at < 0)
@@ -1011,6 +1097,7 @@ public static class Engine
     public static string WithUiText(string text, string key, string value)
     {
         var cr = text.Contains("\r\n") ? "\r" : "";
+        if (text.Length > 0 && !text.EndsWith('\n')) text += cr + "\n";
         var line = $"{key} = \"{value}\"";
         var (lines, at, end) = UiTable(text);
         if (at < 0)

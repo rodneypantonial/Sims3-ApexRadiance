@@ -32,6 +32,11 @@ public sealed partial class MainWindow : Window
     Game? _game, _defaultsFor;
     State? _state;
     bool _offline, _busy, _syncNav, _running;
+    // the game itself is open (_running also counts its launchers and the RTX Remix bridge, which hold its files and can stay
+    // open after it closes); a watched session says it from its own process
+    bool _gameOpen;
+    bool Playing => _session is { } s ? s.Live : _gameOpen;
+    static bool GameOpenNow() => Games.RunningNames().Any(n => Session.GameNames.Any(g => n.Equals(g + ".exe", StringComparison.OrdinalIgnoreCase)));
     List<string> _lastInstall = new();
     bool _lastWasUpdate; // (every component installed was there before: the done screen says updated, not set up)
 
@@ -44,12 +49,27 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // (an error closed while a stopped profile switch waits brings back the way to finish it: it blocks every other change)
+        Activated += OnWindowActivated;
+        ModsInfo.Closed += (bar, e) => { if (e.Reason == InfoBarCloseReason.CloseButton && bar.Severity == InfoBarSeverity.Error) OfferResume(ModProfiles.Pending()); };
+        // a short window: the mod details' head (picture, name, tabs) scrolls with the rest, so the part that scrolls is not a
+        // sliver; the footer with the actions stays
+        ModDetailsPane.SizeChanged += (_, e) =>
+        {
+            var low = e.NewSize.Height < 760;
+            var inside = ModDetailsHead.Parent == ModDetailsScrolled;
+            if (low == inside) return;
+            ((Panel)ModDetailsHead.Parent).Children.Remove(ModDetailsHead);
+            if (low) ModDetailsScrolled.Children.Insert(0, ModDetailsHead);
+            else ((Grid)ModDetailsPane.Child).Children.Insert(0, ModDetailsHead);
+        };
         // (a test run can pick the theme; otherwise it is Windows')
         if (Environment.GetEnvironmentVariable("APEX_LAUNCHER_THEME") is { } pick) Root.RequestedTheme = pick == "light" ? ElementTheme.Light : ElementTheme.Dark;
         else ApplyMode();
         _light = Root.ActualTheme == ElementTheme.Light;
         Design.DesignSystem.Restate();
         Design.DesignSystem.Into(Root.Resources);
+        LoadingSketch();
         HandCursor.Watch(Root);
         ApplyBackdrop();
         ThemeChrome();
@@ -78,6 +98,7 @@ public sealed partial class MainWindow : Window
             if (AppWindow.Presenter is OverlappedPresenter p) (p.PreferredMinimumWidth, p.PreferredMinimumHeight) = (Math.Min((int)(760 * scale), area.Width), Math.Min((int)(560 * scale), area.Height));
         }
         Size(GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0);
+        ModLibrary.Owner = WinRT.Interop.WindowNative.GetWindowHandle(this);
         ((FrameworkElement)Content).Loaded += (_, _) => Size(Content.XamlRoot.RasterizationScale); // the monitor's real scale
         var ico = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "apex.ico");
         if (File.Exists(ico)) AppWindow.SetIcon(ico);
@@ -87,7 +108,7 @@ public sealed partial class MainWindow : Window
         Lang = Environment.GetEnvironmentVariable("APEX_LAUNCHER_LANG") ?? SavedChoice() ?? SystemLanguage(System.Globalization.CultureInfo.CurrentUICulture); // (the variable: UI tests in one language)
         Root.Language = Bcp47(Lang);
         // every screen's buttons follow the game starting or closing (the status and Manage rows are built with that state)
-        _timer.Tick += (_, _) => { if (_session is not null) return; var r = Games.IsRunning(); var closed = _running && !r; if (r != _running) { _running = r; RefreshAll(); } AutoBackupTick(closed); }; // (a watched game: its Session tells the end)
+        _timer.Tick += (_, _) => { if (_session is not null) return; var r = Games.IsRunning(); var open = r && GameOpenNow(); var closed = _running && !r; if (r != _running || open != _gameOpen) { (_running, _gameOpen) = (r, open); RefreshAllBehind(); } if (closed) ExperienceAfter(); AutoBackupTick(closed); }; // (a watched game: its Session tells the end)
         // closing in the middle of an install or a removal would leave the game half changed
         AppWindow.Closing += (w, a) =>
         {
@@ -104,11 +125,25 @@ public sealed partial class MainWindow : Window
 
     async Task StartAsync()
     {
+        ExperienceAfter(); // (a save's options still in place from a session the launcher did not see end)
         _games.AddRange(Games.Detect().Select(Item));
         // the folders picked before (Browse), and the game used last first: an update opens on the game it updates
         var remembered = Games.Remembered();
         foreach (var r in remembered)
             if (!_games.Any(x => x.Game.Bin.Equals(r.Bin, StringComparison.OrdinalIgnoreCase))) _games.Add(Item(r));
+        // what older versions kept next to the game's folders goes to Backups, once (in the background: a file by file
+        // move to another drive can take a while; what can't move is still read where it is)
+        // (before anything reads them or puts an unfinished change back; never from the administrator window)
+        if (!DryRun && !Maintenance && !Elevation.IsElevated)
+        {
+            var docsList = _games.Select(x => Scan.DocumentsFor(x.Game)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            await Task.Run(() =>
+            {
+                foreach (var d in docsList)
+                    try { if (Backups.Move(d) is { Count: > 0 } left) App.Log(new IOException($"{left.Count} files stay where older versions kept them, first: {left[0]}")); }
+                    catch (Exception e) { App.Log(e); }
+            });
+        }
         if (remembered.FirstOrDefault() is { } last && _games.FindIndex(x => x.Game.Bin.Equals(last.Bin, StringComparison.OrdinalIgnoreCase)) is > 0 and var at)
         {
             var item = _games[at];
@@ -116,9 +151,12 @@ public sealed partial class MainWindow : Window
             _games.Insert(0, item);
         }
         // a game folder on the command line (or a shortcut) comes first
-        if (Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() is { } arg && !arg.StartsWith("--") && Games.FromFolder(arg) is { } given
-            && !_games.Any(x => x.Game.Bin.Equals(given.Bin, StringComparison.OrdinalIgnoreCase)))
+        // (one already known moves up too)
+        if (Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() is { } arg && !arg.StartsWith("--") && Games.FromFolder(arg) is { } given)
+        {
+            _games.RemoveAll(x => x.Game.Bin.Equals(given.Bin, StringComparison.OrdinalIgnoreCase));
             _games.Insert(0, Item(given));
+        }
         // the administrator window (--maintain): the game it was opened for
         if (Elevation.Parse(Environment.GetCommandLineArgs()).Bin is { } mb && Games.FromFolder(mb) is { } mg)
         {
@@ -129,6 +167,7 @@ public sealed partial class MainWindow : Window
         if (_games.Count > 0) GameList.SelectedIndex = 0;
         NoGames.Visibility = _games.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _running = Games.IsRunning();
+        _gameOpen = _running && GameOpenNow();
         _timer.Start();
         Localize();
         RefreshGame();
@@ -140,9 +179,11 @@ public sealed partial class MainWindow : Window
         if (!tour) StartUpgrade();
         var pending = tour ? Task.CompletedTask : OpenPendingAsync();
         await LoadReleasesAsync();
+        _ = ReportsLoop();
         if (!tour) MenuTheme();
         if (tour) _ = AuditTourAsync();
         await pending; // (before the dialogs below: a newer one would close theirs)
+        if (!tour && !Maintenance && AuditFile is null) { await BetaNewsAsync(); await BetaInviteAsync(); }
         // (the launcher's choices, applied as if Apply was clicked: the player already did, before Windows asked)
         if (Maintenance && TakeChoices()) OnNext(NextButton, new RoutedEventArgs());
         await CheckSetupUpdateAsync();
@@ -158,6 +199,9 @@ public sealed partial class MainWindow : Window
         _setupOffer = null;
         offer();
     });
+
+    // a "close the game" notice with what still runs (a Sims 3 launcher or bridge left open in the background is easy to miss)
+    string StillOpen(string notice) => Games.RunningNames() is { Count: > 0 } open ? notice + " " + T("Still open: {0}", string.Join(", ", open)) : notice;
 
     // A newer Apex Radiance Setup in the latest Apex release is downloaded and checked, then offered on the start page;
     // Update Setup puts it in place of this exe and starts it. Any failure leaves this Setup working as it is.
@@ -190,7 +234,8 @@ public sealed partial class MainWindow : Window
                     App.Log(e);
                     SetupUpdateInfo.IsOpen = false;
                     // (the new exe quarantined or blocked by an antivirus: said as such)
-                    var shown = e is FileNotFoundException || e is System.ComponentModel.Win32Exception { NativeErrorCode: 2 or 225 or 226 } || Engine.IsVirusBlock(e)
+                    var shown = e is FileNotFoundException own && Engine.OwnLibrary(own) ? Engine.LauncherDamaged(own)
+                        : e is FileNotFoundException || e is System.ComponentModel.Win32Exception { NativeErrorCode: 2 or 225 or 226 } || Engine.IsVirusBlock(e)
                         ? Engine.Antivirus(SelfUpdate.AssetName, Path.GetDirectoryName(file) ?? "") : e;
                     _ = ShowDialog(new ContentDialog { Tag = "!circle-alert", Title = T("The launcher could not update itself"), Content = ErrorContent(ErrorText(shown)), CloseButtonText = T("OK"), XamlRoot = Content.XamlRoot });
                 }
@@ -245,11 +290,19 @@ public sealed partial class MainWindow : Window
         _offline = false;
         _releaseError = null;
         _loading = true;
-        RefreshAll();
+        RefreshAllBehind();
         // each repo on its own: an optional mod's repo that fails only hides that mod's update (its install fetches it again)
         await Task.WhenAll(Repo.Values.Distinct().Select(async r =>
         {
-            try { _latest[r] = await Releases.LatestAsync(r); }
+            try
+            {
+                var latest = await Releases.LatestAsync(r);
+                // (beta channel: a failed listing keeps the stable release)
+                if (r == Releases.Apex && _settings.ApexBeta)
+                    try { latest = Releases.PickApex(latest, await Releases.RecentAsync(r, experimental: true), _settings.ApexBeta)!; } // (read again: switched off meanwhile)
+                    catch (Exception e) { App.Log(e); }
+                _latest[r] = latest;
+            }
             catch (Exception e) { App.Log(e); _latest.Remove(r); if (e is SetupException se) _releaseError = se; }
         }).Append(Task.Run(async () =>
         {
@@ -261,7 +314,7 @@ public sealed partial class MainWindow : Window
         if (Preview is { } v && _latest.GetValueOrDefault(Releases.Apex) is { } apex) _latest[Releases.Apex] = apex with { Tag = "v" + v };
         _offline = !_latest.ContainsKey(Releases.Apex);
         _loading = false;
-        RefreshAll();
+        RefreshAllBehind();
     }
 
     GameItem Item(Game g) => new()
@@ -280,6 +333,10 @@ public sealed partial class MainWindow : Window
         : Engine.PickModernization(_latest.GetValueOrDefault(Releases.Modernization), _modRecent, _game.Edition, _modExp);
 
     // the installed copy is from the other channel than the chosen one's release: installed again (its ts3native.ini too)
+    // Sims 3 Modernization's experimental builds are made for one edition at a time: none for this game's (known only once the
+    // releases were listed), so choosing it would quietly keep the stable one
+    bool NoExperimentalBuild() => _game is { } g && _modRecent is { } rec && !rec.Any(r => Releases.IsExperimental(r.Tag) && Engine.HasModernizationBuild(r, g.Edition));
+
     bool ModChannelChange() => Known(Components.Modernization) is { Length: > 0 } v && ModRelease() is { } r && Releases.IsExperimental(v) != Releases.IsExperimental(r.Tag);
 
     // The installed version: Setup's own record, else the latest release's when the file is identical to it (GitHub's SHA-256
@@ -302,12 +359,25 @@ public sealed partial class MainWindow : Window
         if (s.Installed(c) is { } v) return v;
         var rel = _latest.GetValueOrDefault(Repo[c]);
         var digest = rel?.Assets.FirstOrDefault(a => a.Name == asset)?.Sha256;
-        return digest is not null && File.Exists(file) && Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file))).Equals(digest, StringComparison.OrdinalIgnoreCase)
+        return digest is not null && File.Exists(file) && FileHash(file).Equals(digest, StringComparison.OrdinalIgnoreCase)
             ? rel!.Version : "";
     }
 
+    // (Known is asked many times per screen: a file is hashed again only when its size or time changed)
+    static string FileHash(string file)
+    {
+        var f = new FileInfo(file);
+        var stamp = (f.Length, f.LastWriteTimeUtc);
+        if (_fileHashes.TryGetValue(file, out var hit) && hit.Stamp == stamp) return hit.Hash;
+        using var s = File.OpenRead(file);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(s));
+        _fileHashes[file] = (stamp, hash);
+        return hash;
+    }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ((long, DateTime) Stamp, string Hash)> _fileHashes = new(StringComparer.OrdinalIgnoreCase);
+
     // installed and known to be older than the latest release; a copy of unknown version stays as it is (Repair copies it again)
-    bool NeedsUpdate(string c) => Known(c) is { Length: > 0 } v && Newer(Latest(c), v);
+    bool NeedsUpdate(string c) => Known(c) is { Length: > 0 } v && Newer(Latest(c), v) && !(c == Components.Modernization && KitHolds(apex: false));
 
     static bool Newer(string? latest, string? installed) => Releases.Newer(latest, installed);
 
@@ -318,6 +388,9 @@ public sealed partial class MainWindow : Window
         if (step == GameSettingsScreen && _step != step) FreshGameSettings();
         if (step == HealthScreen && _step != step) (_healthPage, _healthNote) = ("", null); // (Health opens on its overview)
         _step = step;
+        HideLoading();
+        WatchDocs();
+        OutsideCheck();
         SavesNote.IsOpen = false;
         (SavesBar.Visibility, _savesPage) = (Visibility.Collapsed, "");
         HideSide();
@@ -337,6 +410,62 @@ public sealed partial class MainWindow : Window
     }
 
     // the sidebar shows the screen that is open (also after a refused jump); Install and Done have no item
+    // Home's card as it will stand (its shape, the name, the line and Play and More at its foot), in the theme's quiet fills,
+    // and a soft light that passes over it while the games are found
+    void LoadingSketch()
+    {
+        var tile = Res("ApexTileBrush");
+        Border Bar(double w, double h, double r) => new() { Width = w, Height = h, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(r), Background = tile };
+        var foot = new StackPanel { Spacing = Design.Space.X3, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(Design.Space.X8) };
+        foot.Children.Add(Bar(280, 36, Design.Radius.Tag));
+        foot.Children.Add(Bar(220, 14, Design.Radius.Tag));
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Design.Space.X2, Margin = new Thickness(0, Design.Space.X3, 0, 0) };
+        buttons.Children.Add(Bar(150, 56, Design.Radius.Control));
+        buttons.Children.Add(Bar(56, 56, Design.Radius.Control));
+        foot.Children.Add(buttons);
+        // (the light: a band of the sheen moving across, its stops shifted together)
+        var sheen = App.Light ? Windows.UI.Color.FromArgb(0xB0, 255, 255, 255) : Windows.UI.Color.FromArgb(0x0E, 255, 255, 255);
+        var clear = Windows.UI.Color.FromArgb(0, sheen.R, sheen.G, sheen.B);
+        var stops = new[] { new GradientStop { Color = clear, Offset = -0.6 }, new GradientStop { Color = sheen, Offset = -0.3 }, new GradientStop { Color = clear, Offset = 0 } };
+        var band = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0.3), EndPoint = new Windows.Foundation.Point(1, 0.7) };
+        foreach (var s in stops) band.GradientStops.Add(s);
+        var inside = new Grid();
+        inside.Children.Add(foot);
+        inside.Children.Add(new Microsoft.UI.Xaml.Shapes.Rectangle { Fill = band, IsHitTestVisible = false });
+        var card = new Border
+        {
+            Child = inside, CornerRadius = new CornerRadius(Design.Radius.Card), Background = Res("ApexCardBrush"), BorderThickness = new Thickness(1),
+            BorderBrush = Res("ApexCardBorderBrush"), VerticalAlignment = VerticalAlignment.Top, MinHeight = 360,
+        };
+        // (Home's picture keeps its wide shape: the same height here, so Home comes in where the sketch stood)
+        Loading.SizeChanged += (_, e) => card.Height = Math.Min(e.NewSize.Height - Design.Space.X8 - 28, Math.Max(360, (e.NewSize.Width - 2 * Design.Space.Page) * 9 / 16));
+        Loading.Children.Add(card);
+        if (!AnimationsOn) return;
+        var sb = new Storyboard { RepeatBehavior = RepeatBehavior.Forever };
+        foreach (var s in stops)
+        {
+            var move = new DoubleAnimation { By = 1.9, Duration = TimeSpan.FromMilliseconds(1600), EnableDependentAnimation = true, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
+            Storyboard.SetTarget(move, s); Storyboard.SetTargetProperty(move, "Offset");
+            sb.Children.Add(move);
+        }
+        sb.Begin();
+        _loadingSweep = sb;
+    }
+    Storyboard? _loadingSweep;
+
+    // the start's loading screen fades out over the first screen
+    void HideLoading()
+    {
+        if (Loading.Visibility != Visibility.Visible || Loading.Opacity < 1) return;
+        if (!AnimationsOn) { Loading.Visibility = Visibility.Collapsed; _loadingSweep?.Stop(); return; }
+        var fade = new DoubleAnimation { From = 1, To = 0, Duration = TimeSpan.FromMilliseconds(Design.Motion.Base), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+        var sb = new Storyboard();
+        Storyboard.SetTarget(fade, Loading); Storyboard.SetTargetProperty(fade, "Opacity");
+        sb.Children.Add(fade);
+        sb.Completed += (_, _) => { Loading.Visibility = Visibility.Collapsed; _loadingSweep?.Stop(); };
+        sb.Begin();
+    }
+
     void SyncNav()
     {
         _syncNav = true;
@@ -494,7 +623,7 @@ public sealed partial class MainWindow : Window
         FooterNote.Text = _step switch
         {
             ComponentsStep or WizardSettings when _running && Wizard => T("Waiting for the game to close\u2026"),
-            GameStep or ComponentsStep when _running => T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to continue."),
+            GameStep or ComponentsStep when _running => StillOpen(T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to continue.")),
             GameStep when Wizard && _gameAllSet => T("All set to install."),
             GameSettingsScreen => _running ? T("Close The Sims 3 to continue") : GameSettingsCount() > 0 ? T("Each file is copied before it changes.") : "",
             WizardSettings => T("Each file is copied before it changes."),
@@ -637,14 +766,27 @@ public sealed partial class MainWindow : Window
             b.Click += (_, _) => click();
             return b;
         }
-        // Modernization's channel as a small menu in its row (the radio buttons stay the source of truth)
+        // two channels side by side (Apex's and Modernization's), 200 wide as the menus below them
+        Design.Segmented Channels(string first, string second, int on, string name, Action<int> pick)
+        {
+            var s = new Design.Segmented([(null, first), (null, second)], on, i =>
+            {
+                _refocus = (name, FocusState.Programmatic);
+                Later(() => pick(i)); // (later: the rows are built again, this control included)
+            }, fill: true) { Width = 200 };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(s, name);
+            if (_refocus is { } f && f.Name == name) { _refocus = null; s.FocusWhenShown(); }
+            return s;
+        }
+        // Modernization's channel in its row (the radio buttons stay the source of truth)
         FrameworkElement Channel()
         {
-            var c = new ComboBox { Width = 136, IsEnabled = ModStable.IsEnabled, SelectedIndex = ModExperimental.IsChecked == true ? 1 : 0 };
-            c.Items.Add(T("Stable")); c.Items.Add(T("Experimental"));
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(c, T("Channel"));
-            // (later: the rows are built again while the menu is still closing)
-            c.SelectionChanged += (_, _) => { var pick = c.SelectedIndex == 1 ? ModExperimental : ModStable; Later(() => pick.IsChecked = true); };
+            var none = NoExperimentalBuild();
+            var c = Channels(T("Stable"), T("Experimental"), ModExperimental.IsChecked == true && !none ? 1 : 0, T("Channel") + " Sims 3 Modernization",
+                i => (i == 1 ? ModExperimental : ModStable).IsChecked = true);
+            var buttons = c.Children.OfType<Button>().ToList();
+            foreach (var b in buttons) b.IsEnabled = ModStable.IsEnabled;
+            if (none) { buttons[1].IsEnabled = false; ToolTipService.SetToolTip(c, T("No experimental build for this version of the game yet.")); }
             return c;
         }
         // (the install draws its rows as one list per group, as its prototype; Components keeps a card per row)
@@ -676,11 +818,12 @@ public sealed partial class MainWindow : Window
             if (other.Child is Grid row && _tight.TryAdd(row, row)) Tight(row);
         }
         // a narrow window: the words of a row get the room its state and control can spare
+        const double EndsWidth = 252; // (a menu 200 wide and a switch beside it)
         static void Tight(Grid g) => g.SizeChanged += (_, e) =>
         {
             var tight = e.NewSize.Width < 700;
             g.ColumnDefinitions[2].Width = new GridLength(tight ? 128 : 152);
-            g.ColumnDefinitions[3].Width = tight ? GridLength.Auto : new GridLength(200);
+            g.ColumnDefinitions[3].Width = tight ? GridLength.Auto : new GridLength(EndsWidth);
         };
         Border Card(UIElement child, double pad)
         {
@@ -696,7 +839,7 @@ public sealed partial class MainWindow : Window
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.ColumnDefinitions.Add(new ColumnDefinition());
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(wizard ? 0 : 152) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = wizard ? GridLength.Auto : new GridLength(200) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = wizard ? GridLength.Auto : new GridLength(EndsWidth) });
             icon.VerticalAlignment = VerticalAlignment.Center;
             g.Children.Add(icon);
             var words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
@@ -751,6 +894,33 @@ public sealed partial class MainWindow : Window
             }
             return t;
         }
+        // what draws the game: under Apex Radiance in Components, after Modernization in the install
+        void Renderer()
+        {
+            if (wizard) Row(IconBox("monitor"), RendererShort(_renderer),
+                _renderer == RBridge ? T("About 600 MB more memory for big worlds") : _renderer == RDxvk ? T("Vulkan, fewer stutters") : RendererState.Text,
+                null, null, false, Button(T("Change"), () => OnChangeRenderer(this, new RoutedEventArgs())));
+            else
+            {
+                var choices = _rendererCards.Keys.ToList();
+                if (!choices.Contains(_renderer)) choices.Add(_renderer);
+                var menu = new ComboBox { Width = 200, SelectedIndex = choices.IndexOf(_renderer) };
+                foreach (var c in choices) menu.Items.Add(RendererShort(c));
+                menu.SelectedIndex = choices.IndexOf(_renderer);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(menu, T("Graphics"));
+                menu.SelectionChanged += (_, _) =>
+                {
+                    if (menu.SelectedIndex < 0 || choices[menu.SelectedIndex] == _renderer) return;
+                    var pick = choices[menu.SelectedIndex];
+                    Later(() => { _renderer = pick; RefreshComponents(); });
+                };
+                // (a choice missing from the menu says why: the card or driver cannot run it; a change chosen keeps its own line)
+                var blocked = BridgeDetail.Text.Length > 0 && _state is { } rs && _renderer == RendererOf(rs);
+                Row(IconBox("monitor"), T("Graphics"), T("What draws the game on your screen"), null,
+                    blocked ? Tip(StateText(BridgeDetail.Text, Res("ApexWarningBrush"))!) : StateText(RendererState.Text, RendererState.Foreground),
+                    Changes(Components.Bridge, Components.Dxvk), menu);
+            }
+        }
         // Apex Radiance on top: the first row of the install's list; in Components a card of its own with its version and state
         if (wizard)
         {
@@ -763,27 +933,15 @@ public sealed partial class MainWindow : Window
             var have = _state?.ApexVersion;
             var latest = Latest(Components.Apex);
             var apexUpdate = planAdd.Contains(Components.Apex); // (what Apply does: a test build is kept, so it is no update)
-            var g = new Grid { ColumnSpacing = 16, VerticalAlignment = VerticalAlignment.Center };
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            g.ColumnDefinitions.Add(new ColumnDefinition());
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            g.Children.Add(new Image { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/apex_logo.png")), Width = 48, Height = 48, VerticalAlignment = VerticalAlignment.Center });
-            var words = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-            words.Children.Add(new TextBlock { Text = "Apex Radiance", FontSize = 20, FontWeight = FontWeights.SemiBold });
-            words.Children.Add(new TextBlock { Text = T("Lighting, picture and performance for The Sims 3"), FontSize = 13, Foreground = Res("ApexMutedBrush"), TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 });
-            Grid.SetColumn(words, 1); g.Children.Add(words);
-            var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, VerticalAlignment = VerticalAlignment.Center };
             var version = apexUpdate && have is not null && latest is not null ? have + " \u2192 " + latest : have;
-            if (version is { Length: > 0 }) right.Children.Add(new TextBlock { Text = version, FontSize = 13, Foreground = Res("ApexMutedBrush"), VerticalAlignment = VerticalAlignment.Center });
-            var chip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            if (!apexUpdate) chip.Children.Add(Lucide.Icon("check", 13, Res("ApexSoftTextBrush")));
-            chip.Children.Add(new TextBlock { Text = apexUpdate ? T("Update ready") : T("Up to date"), FontSize = 12, Foreground = Res("ApexSoftTextBrush") });
-            right.Children.Add(new Border { Child = chip, Background = Res("ApexPillBrush"), CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 4, 10, 5), VerticalAlignment = VerticalAlignment.Center });
-            Grid.SetColumn(right, 2); g.Children.Add(right);
-            var hero = Card(g, 20);
-            hero.MinHeight = 88;
-            hero.CornerRadius = new CornerRadius(12);
-            WizardRows.Children.Add(hero);
+            var mark = new Image { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/apex_logo.png")), Width = Design.Size.Tile, Height = Design.Size.Tile };
+            // Apex's channel (the same choice as Settings > Updates)
+            var channel = Channels(T("Stable"), T("Beta"), _settings.ApexBeta ? 1 : 0, T("Channel") + " Apex Radiance",
+                i => { _settings.ApexBeta = i == 1; _settings.Save(); _ = LoadReleasesAsync(); });
+            foreach (var b in channel.Children.OfType<Button>()) ToolTipService.SetToolTip(b, T("Get new versions early. They may have bugs."));
+            Row(mark, "Apex Radiance", T("Lighting, picture and performance for The Sims 3"), null,
+                version is { Length: > 0 } ? new TextBlock { Text = version, FontSize = 13, Foreground = Res("ApexMutedBrush") } : null, apexUpdate, channel);
+            Renderer(); // (part of the mod: in Apex Radiance's block)
         }
         S3ssDot.Visibility = Changes(Components.S3ss) ? Visibility.Visible : Visibility.Collapsed;
         S3ppDot.Visibility = Changes(Components.S3pp) ? Visibility.Visible : Visibility.Collapsed;
@@ -791,30 +949,8 @@ public sealed partial class MainWindow : Window
         if (!wizard) Label(T("Parts of Apex Radiance"));
         if (CoreModernization.Visibility == Visibility.Visible)
             Row(IconBox("wrench"), "Sims 3 Modernization", ModDesc.Text, null, State(ModPill), Changes(Components.Modernization),
-                wizard || ModChannel.Visibility != Visibility.Visible ? null : Channel(), Mirror(ModToggle, "Sims 3 Modernization"));
-        if (wizard) Row(IconBox("monitor"), RendererShort(_renderer),
-            _renderer == RBridge ? T("About 600 MB more memory for big worlds") : _renderer == RDxvk ? T("Vulkan, fewer stutters") : RendererState.Text,
-            null, null, false, Button(T("Change"), () => OnChangeRenderer(this, new RoutedEventArgs())));
-        else
-        {
-            var choices = _rendererCards.Keys.ToList();
-            if (!choices.Contains(_renderer)) choices.Add(_renderer);
-            var menu = new ComboBox { Width = 200, SelectedIndex = choices.IndexOf(_renderer) };
-            foreach (var c in choices) menu.Items.Add(RendererShort(c));
-            menu.SelectedIndex = choices.IndexOf(_renderer);
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(menu, T("Graphics"));
-            menu.SelectionChanged += (_, _) =>
-            {
-                if (menu.SelectedIndex < 0 || choices[menu.SelectedIndex] == _renderer) return;
-                var pick = choices[menu.SelectedIndex];
-                Later(() => { _renderer = pick; RefreshComponents(); });
-            };
-            // (a choice missing from the menu says why: the card or driver cannot run it; a change chosen keeps its own line)
-            var blocked = BridgeDetail.Text.Length > 0 && _state is { } rs && _renderer == RendererOf(rs);
-            Row(IconBox("monitor"), T("Graphics"), T("What draws the game on your screen"), null,
-                blocked ? Tip(StateText(BridgeDetail.Text, Res("ApexWarningBrush"))!) : StateText(RendererState.Text, RendererState.Foreground),
-                Changes(Components.Bridge, Components.Dxvk), menu);
-        }
+                Mirror(ModToggle, "Sims 3 Modernization"), wizard ? null : ModChannel.Visibility == Visibility.Visible ? Channel() : new Border { Width = 200 });
+        if (wizard) Renderer();
         Row(IconBox("rotate-ccw"), T("TS3Wrap"), Why(RestartToggle, RestartPill, T("Opens your last save again with free memory when the game is running out")), null, State(RestartPill), Changes(Components.RestartHost), Mirror(RestartToggle, "TS3Wrap"));
         if (SmoothSection.Visibility == Visibility.Visible && SmoothCard.Visibility == Visibility.Visible && (!wizard || SmoothToggle.IsEnabled))
         {
@@ -903,7 +1039,7 @@ public sealed partial class MainWindow : Window
                     NavigateUri = new Uri($"https://github.com/{Releases.Apex}/releases/tag/{Uri.EscapeDataString(rel.Tag)}") });
             CardRow(UpdateList, left, $"{(Known(c) is { Length: > 0 } v ? v : "?")} \u2192 {Latest(c)}", "ApexSoftTextBrush");
         }
-        if (_running) CardStrip(UpdateList, T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to update."), null);
+        if (_running) CardStrip(UpdateList, StillOpen(T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to update.")), null);
 
     }
 
@@ -1091,6 +1227,15 @@ public sealed partial class MainWindow : Window
 
     // ---------- refresh ----------
 
+    // a refresh the player did not ask for (the game started or closed, the release check answered): the Gallery keeps what
+    // the player is doing on it (its scroll, an open album, a picture being placed)
+    void RefreshAllBehind()
+    {
+        _behind = true;
+        try { RefreshAll(); } finally { _behind = false; }
+    }
+    bool _behind;
+
     void RefreshAll()
     {
         LangText.Text = Languages.First(l => l.Code == Lang).Name;
@@ -1124,7 +1269,7 @@ public sealed partial class MainWindow : Window
             // checked at every start: the player learns about a new release here, without visiting GitHub
             var lines = ups.Select(c => T("{0} {1} → {2}", Name(c), Known(c) is { Length: > 0 } v ? v : "?", Latest(c)!));
             SetInfo(WelcomeInfo, InfoBarSeverity.Informational, T("Updates available"),
-                string.Join(", ", lines) + ". " + (_running ? T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to update.") : T("The Update button installs them.")));
+                string.Join(", ", lines) + ". " + (_running ? StillOpen(T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to update.")) : T("The Update button installs them.")));
         }
         // (a game with Apex, checked and current: the status card's header says so)
         else WelcomeInfo.IsOpen = false;
@@ -1223,7 +1368,7 @@ public sealed partial class MainWindow : Window
         if (s.Layer == Layer.Bridge && Newer(Latest(Components.Bridge), s.Installed(Components.Bridge) ?? "")) l.Add(Components.Bridge);
         if (s.Layer == Layer.Dxvk && s.Installed(Components.Dxvk) is { } d && Newer(Latest(Components.Dxvk), d)) l.Add(Components.Dxvk);
         foreach (var c in new[] { Components.S3ss, Components.Modernization, Components.MonoPatcher, Components.RestartHost })
-            if (Known(c) is { Length: > 0 } v && Newer(Latest(c), v)) l.Add(c);
+            if (Known(c) is { Length: > 0 } v && Newer(Latest(c), v) && !(c == Components.Modernization && KitHolds(apex: false))) l.Add(c);
         return l;
     }
 
@@ -1682,9 +1827,14 @@ public sealed partial class MainWindow : Window
         : kind == "amd" ? T(Engine.FriendlyFrameGenError(error, true, on ?? true))
         : T("Could not change Apex's frame limit: {0}", error);
 
-    void OnModChannel(object sender, RoutedEventArgs e)
+    async void OnModChannel(object sender, RoutedEventArgs e)
     {
         _modExp = ModExperimental.IsChecked == true;
+        RefreshComponents();
+        // (the experimental builds were not listed at start, GitHub's limit say: asked again, so Apply can show)
+        if (!_modExp || _modRecent is not null) return;
+        try { _modRecent = await Releases.RecentAsync(Releases.Modernization, experimental: true); }
+        catch (Exception x) { App.Log(x); return; }
         RefreshComponents();
     }
 
@@ -1809,7 +1959,7 @@ public sealed partial class MainWindow : Window
         {
             var g = new Grid { ColumnSpacing = Design.Space.IconToText };
             foreach (var w in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto }) g.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
-            g.Children.Add(Design.IconTile.Of(icon));
+            g.Children.Add(icon.StartsWith("brand:", StringComparison.Ordinal) ? Brand.Tile(icon[6..]) : Design.IconTile.Of(icon)); // (brand: a sign-in provider's own mark)
             var s = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
             s.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             if (text.Length > 0) s.Children.Add(new TextBlock { Text = text, FontSize = 12, Foreground = Res("ApexMutedBrush"), TextWrapping = TextWrapping.Wrap });
@@ -1845,9 +1995,11 @@ public sealed partial class MainWindow : Window
         if (_state is not { } s || _game is not { } g) return;
         SetDefaults();
         var latest = Latest(Components.Apex) ?? "";
-        ApexDesc.Text = TestBuildNow() ? T("Test build {0}: kept as it is.", s.ApexVersion!)
+        ApexDesc.Text = KitHolds(apex: true) ? T("Test fix for report #{0}: updates wait until it is removed.", _kit!.Report)
+            : TestBuildNow() ? T("Test build {0}: kept as it is.", s.ApexVersion!)
             : s.ApexVersion is null ? T("Installs {0} into Game\\Bin.", latest)
             : s.ApexVersion == "?" ? T("Replaces the installed copy with {0}. Your settings are kept.", latest)
+            : LeavingBeta(s.ApexVersion) ? T("Replaces the installed copy with {0}. Your settings are kept.", latest)
             : Newer(latest, s.ApexVersion) ? T("Updates {0} to {1}. Your settings are kept.", s.ApexVersion, latest)
             : T("{0} is installed and up to date: nothing to change.", s.ApexVersion);
 
@@ -1908,11 +2060,15 @@ public sealed partial class MainWindow : Window
             ? T("Fixes stutters, Sims getting stuck and crashes")
             : T("Not available for this game version. It works with Steam 1.67.2 and EA app 1.69.47.");
         ModChannel.Visibility = ModToggle.IsOn && g.ModernizationSupported ? Visibility.Visible : Visibility.Collapsed;
+        ModExperimental.IsEnabled = !NoExperimentalBuild();
 
         UpdateFooter();
     }
 
-    bool TestBuildNow() => _game is { } g && _state is { } s && Verify.TestBuild(g, s, _latest.GetValueOrDefault(Repo[Components.Apex]));
+    bool TestBuildNow() => KitHolds(apex: true) || _game is { } g && _state is { } s && !LeavingBeta(s.ApexVersion) && Verify.TestBuild(g, s, _latest.GetValueOrDefault(Repo[Components.Apex]));
+
+    // Stable chosen with a newer beta installed (Apex, or the bridge that came with it): Apply goes back
+    bool LeavingBeta(string? installed) => !KitHolds(apex: true) && Releases.LeavingBeta(installed, Latest(Components.Apex), _settings.ApexBeta);
 
     // what Apply does to a component, under its name: kept, installed, updated or removed
     (string, string) StateLine(string c, bool on, bool present, bool wrong)
@@ -1923,7 +2079,7 @@ public sealed partial class MainWindow : Window
         if (!on) return (v is { Length: > 0 } ? T("{0} \u00b7 will be removed", v) : T("Will be removed"), "ApexWarningBrush");
         if (wrong) return (T("Wrong version for this game"), "ApexWarningBrush");
         if (v is not { Length: > 0 }) return ("", "ApexMutedBrush");
-        return Newer(latest, v) || c == Components.Modernization && ModChannelChange() ? (T("{0} \u2192 {1}", v, latest!), "ApexAccentBrush") : (v, "ApexMutedBrush");
+        return Newer(latest, v) || c == Components.Modernization && ModChannelChange() || c is Components.Bridge or Components.RestartHost && latest is not null && LeavingBeta(v) ? (T("{0} \u2192 {1}", v, latest!), "ApexAccentBrush") : (v, "ApexMutedBrush");
     }
 
     static void SetState(TextBlock line, (string Text, string Brush) state)
@@ -1945,12 +2101,13 @@ public sealed partial class MainWindow : Window
         var add = new List<string>();
         var del = new List<string>();
         if (_state is not { } s || _game is not { } g) return (add, del);
-        if (s.ApexVersion is null || s.ApexVersion == "?" || Newer(Latest(Components.Apex), s.ApexVersion) && !TestBuildNow()) add.Add(Components.Apex);
+        if (s.ApexVersion is null || s.ApexVersion == "?" || Newer(Latest(Components.Apex), s.ApexVersion) && !TestBuildNow() || LeavingBeta(s.ApexVersion)) add.Add(Components.Apex);
 
         var cur = RendererOf(s);
         if (_renderer == cur)
         {
-            if (cur == RBridge && Newer(Latest(Components.Bridge), s.Installed(Components.Bridge) ?? "")) add.Add(Components.Bridge);
+            if (cur == RBridge && (Newer(Latest(Components.Bridge), s.Installed(Components.Bridge) ?? "")
+                || Latest(Components.Bridge) is not null && LeavingBeta(s.Installed(Components.Bridge)))) add.Add(Components.Bridge);
             if (cur == RDxvk && s.Installed(Components.Dxvk) is { } v && Newer(Latest(Components.Dxvk), v)) add.Add(Components.Dxvk);
         }
         else
@@ -1968,7 +2125,7 @@ public sealed partial class MainWindow : Window
         }
         Optional(Components.S3ss, S3ssToggle.IsOn, s.S3ss, NeedsUpdate(Components.S3ss));
         Optional(Components.MonoPatcher, MonoToggle.IsOn, s.MonoPatcher, NeedsUpdate(Components.MonoPatcher));
-        Optional(Components.RestartHost, RestartToggle.IsOn, s.RestartHost, NeedsUpdate(Components.RestartHost));
+        Optional(Components.RestartHost, RestartToggle.IsOn, s.RestartHost, NeedsUpdate(Components.RestartHost) || Latest(Components.RestartHost) is not null && LeavingBeta(s.Installed(Components.RestartHost)));
         // Sims 3 Performance Patch: installed from the player's own download only
         if (S3ppPresent && !S3ppToggle.IsOn) del.Add(Components.S3pp);
         if (!S3ppPresent && _s3ppArchive is not null && _s3ppFor == g.Bin) add.Add(Components.S3pp);
@@ -2199,6 +2356,7 @@ public sealed partial class MainWindow : Window
                 RefreshAll();
             }
             else if (!_updatingForPlay) Show(DoneStep);
+            await BetaNewsAsync(); // (before Play goes on to start the game)
         }
         catch (Exception ex)
         {
@@ -2492,7 +2650,7 @@ public sealed partial class MainWindow : Window
     async Task RestoreAsync(RestorePoint p, bool ask = true, InfoBar? bar = null)
     {
         if (_game is not { } g || _busy) return;
-        if (_running) { SetInfo(bar ?? ManageInfo, InfoBarSeverity.Warning, T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to continue."), ""); return; }
+        if (_running) { SetInfo(bar ?? ManageInfo, InfoBarSeverity.Warning, StillOpen(T("Close The Sims 3, its launcher, TS3Wrap (ts3wrap.exe) and the RTX Remix bridge (NvRemixBridge.exe) to continue.")), ""); return; }
         if (ask && !await Confirm(T("Restore this point?"), T("The launcher puts back the files as they were before this change, and undoes every change made after it. Close the game first."), T("Restore"))) return;
         await Guarded(() =>
         {
@@ -2529,7 +2687,7 @@ public sealed partial class MainWindow : Window
         if (s.S3ss) l.Add(Components.S3ss);
         if (s.MonoPatcher) l.Add(Components.MonoPatcher);
         if (s.RestartHost) l.Add(Components.RestartHost);
-        if (s.Modernization && _game!.ModernizationSupported) l.Add(Components.Modernization);
+        if (s.Modernization && _game!.ModernizationSupported && !KitHolds(apex: false)) l.Add(Components.Modernization);
         if (Engine.NeedsLoader(s, false)) l.Add(Components.Loader);
         return InstallAsync(l);
     }
@@ -2603,8 +2761,8 @@ public sealed partial class MainWindow : Window
 
     async Task ReadLicence(string name, string text)
     {
-        var body = new TextBlock { Text = text.Trim(), FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Foreground = Res("ApexSoftTextBrush") };
-        var d = new ContentDialog { Tag = "file-code", Title = name, Content = new ScrollViewer { Content = body, Width = Design.Dialogs.Medium, MaxHeight = 420, Margin = new Thickness(0, 0, -16, 0), Padding = new Thickness(0, 0, 16, 0) }, CloseButtonText = T("Close"), XamlRoot = Content.XamlRoot };
+        var body = new TextBlock { Width = Design.Dialogs.Medium, Text = text.Trim(), FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Foreground = Res("ApexSoftTextBrush") };
+        var d = new ContentDialog { Tag = "file-code", Title = name, Content = DialogScroll(body, 420), CloseButtonText = T("Close"), XamlRoot = Content.XamlRoot };
         await ShowDialog(d);
     }
 
@@ -2627,6 +2785,7 @@ public sealed partial class MainWindow : Window
     public void ShowUnexpected(Exception e, bool log = true)
     {
         if (log) App.Log(e);
+        HideLoading(); // (a start that failed must not leave the sketch over a window that cannot be used)
         if (_showingUnexpected || Content?.XamlRoot is null) return;
         _showingUnexpected = true;
         DispatcherQueue.TryEnqueue(async () =>
@@ -2733,9 +2892,28 @@ public sealed partial class MainWindow : Window
     // WinUI allows one open ContentDialog: a newer one closes the open one (a Confirm closed so reads as Cancel)
     ContentDialog? _dialog;
     Task<ContentDialogResult>? _dialogShown;
+    // a list inside a pane or a page that scrolls already: the outer scroll is the only one (a second one inside stopped
+    // short of the last row and took the wheel); in a scrolling parent it lays every row out anyway
+    static T OneScroll<T>(T list) where T : ListViewBase
+    {
+        ScrollViewer.SetVerticalScrollMode(list, ScrollMode.Disabled);
+        ScrollViewer.SetVerticalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+        return list;
+    }
+
+    // a dialog's body that can be taller than the window: it scrolls on its own, as high as the window allows, with the
+    // scroll bar in a gutter of its own beside the content (the dialog's own scrolling cut the last row off)
+    ScrollViewer DialogScroll(UIElement body, double max = 640) => new()
+    {
+        Content = body, MaxHeight = Math.Clamp(Content.XamlRoot.Size.Height - 220, 280, max), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        Margin = new Thickness(0, 0, -Design.Space.X6, 0), Padding = new Thickness(0, 0, Design.Space.X6, 0), // (the bar on the dialog's edge: its padding is X6, Dialogs.Dress)
+    };
+
+    bool _replacingDialog;
     async Task<ContentDialogResult> ShowDialog(ContentDialog d)
     {
-        while (_dialog is { } open) { open.Hide(); await _dialogShown!; }
+        // (_replacingDialog: a dialog that keeps itself open on Esc, as the report's captures view, lets this Hide through)
+        while (_dialog is { } open) { _replacingDialog = true; try { open.Hide(); } finally { _replacingDialog = false; } await _dialogShown!; }
         _dialog = d;
         d.RequestedTheme = Root.ActualTheme; // (nor the theme, when it is not Windows' own)
         d.Language = Root.Language; // (a dialog is a popup: it does not inherit the window's language)

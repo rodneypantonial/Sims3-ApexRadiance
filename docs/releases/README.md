@@ -5,6 +5,30 @@ One page per published version of Apex Radiance (`ApexRadiance.asi`, repository
 GitHub release text in a common layout. Unreleased work is described in the feature pages with the status
 "In development"; it gets a page here only when it is published.
 
+- [4.3.18](4.3.18.md): Apex Launcher 2.6.4 goes back from a beta to the stable version.
+- [4.3.17](4.3.17.md): lot detail is ready for lots unloaded by a newer Sims 3 Modernization; bridge rewind slots.
+- [4.3.16](4.3.16.md): Apex Launcher 2.6.1 lets you leave `.package` files out of Apex Launcher.
+- [4.3.15](4.3.15.md): Apex Launcher 2.6.0 adds the beta channel, *Beta versions of Apex Radiance*.
+- [4.3.14](4.3.14.md): Apex Launcher 2.5.20 merges a Sims 3 Modernization update's new settings into ts3native.ini and keeps the ones the player changed.
+- [4.3.12](4.3.12.md): Apex Launcher 2.5.19 names the mods inside a merge that a conflict is about.
+- [4.3.11](4.3.11.md): Apex Launcher 2.5.18 names a mod already inside another as the one to turn off, and offers Turn off only on it.
+- [4.3.10](4.3.10.md): lot ground light carries on past the lot border when a shader-replacing mod ships its own lot light pass; Apex Launcher 2.5.17 counts Send logs captures by their zipped size and signs test kits with a new key; test kits carry the restart host and the RTX Remix bridge and ask before Play whether they worked.
+- [4.3.9](4.3.9.md): a lot's floors no longer crash the game right after the game rebuilds them: the floor's draw list is cleared as its pieces are freed and a floor draws only pieces it still owns.
+- [4.3.8](4.3.8.md): Ambient Occlusion shades the map view again when Sims3SettingsSetter wraps the game's map view check; Apex Launcher 2.5.16 offers the updates from Open this save again.
+- [4.3.7](4.3.7.md): with the RTX Remix bridge, a lot's floor no longer crashes the game in Build mode; Apex Launcher 2.5.15 shows changes made outside on Mods, Saves and the Gallery by themselves and splits script mods in a merge in parts.
+- [4.3.6](4.3.6.md): Apex Launcher 2.5.5 warns about a script mod installed twice only for a real conflict, never installs MonoPatcher's or Sims 3 Modernization's package a second time, and tells when Tiny UI Fix needs to run again.
+- [4.3.5](4.3.5.md): crash reports name the script methods running when the game crashed, Send report lists the player's mods with the ones installed twice first, and Apex Launcher 2.5.4 never loads a mod twice and keeps saves and their backups safe in every case an audit found.
+- [4.3.4](4.3.4.md): Shaders run `.fx` effects as ReShade 6.8.0 does on Direct3D 9, checked against ReShade over the 45 packs of its list; Apex Launcher 2.5.3 asks for a report description.
+- [4.3.3](4.3.3.md): Shaders run the whole preset at the end of the frame as ReShade does when the interface is shaded, and the look stays on through Edit Town.
+- [4.3.2](4.3.2.md): Apex Launcher 2.5.2: Give priority moves the mod you chose, waits for the check after each change and rechecks in a fraction of a second.
+- [4.3.1](4.3.1.md): Apex Launcher 2.5.1, a Report a problem page with one report that fills itself, an optional video, and a Looks flicker fix.
+- [4.3.0](4.3.0.md): Apex Launcher 2.5.0 sends Report a problem from the launcher, signed in once with Discord or GitHub, and follows each report in Health.
+- [4.2.3](4.2.3.md): Apex Launcher 2.4.2, a merge's details with Add mods in the footer and a list of mods that scrolls.
+- [4.2.2](4.2.2.md): the EA app version started from Apex Launcher no longer opens worlds in edit-in-game mode.
+- [4.2.1](4.2.1.md): Apex Launcher 2.4.1 keeps a merge's originals right in its backup folder instead of folders inside folders.
+- [4.2.0](4.2.0.md): Apex Launcher 2.4.0 with a save's own experience (mod profile, game options, graphics), every backup in one folder outside Mods and merges in two steps.
+- [4.1.9](4.1.9.md): Apex Launcher 2.3.8 with eight pull requests by Rodney Pantonial: worlds without administrator, mods' per-save data in backups, the restart host's exact save, an instant camera turn and the out-of-process groundwork.
+- [4.1.8](4.1.8.md): Apex Launcher 2.3.7 names what is still open when the game has to be closed; the EA app version's direct start also needs the wininet.dll loader.
 - [4.1.7](4.1.7.md): Apex Launcher 2.3.6: its own update joins Home's update button instead of a dialog.
 - [4.1.6](4.1.6.md): Apex Launcher 2.3.5 and Apex Radiance 4.1.6: a save opened on the EA app version no longer starts paused.
 - [4.1.5](4.1.5.md): Apex Launcher 2.3.4: Home's note that the game closed on its own can be closed, and a game started by the test runner is no longer counted as the player's.

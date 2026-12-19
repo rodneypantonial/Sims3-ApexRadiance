@@ -97,3 +97,55 @@ than Bin found no `dxvk.conf`. Which folder that start used is unverified. Patch
 next to the client. The package's `dxvk.conf` keeps the profile's ids but no longer sets its name: the game finds device
 `0x1080` in `GraphicsCards.sgr` and takes the tier from that entry, so the name only reaches the logs (verified in the
 1.67 script files; in game unverified).
+
+### 2026-12-02: a crash in the bridge that came from a floor's freed draw data
+
+A game under the bridge closed while a lot loaded (4.3.1-dev.15, ts3native 0.36.307 in Bin). The dump showed the bridge
+client's `SetVertexDeclaration` (`d3d9.dll+0x3C960`) reading a usage counter through NULL: the declaration it was
+handed, `0x555495EF`, was not one. The game's level floor object (vtable `0x01062680`) draws a piece with slot 6
+(`0x00A851F0`): its draw owner is `this+0x2E0[index]`, and the callback `0x00A84D00` binds the owner's vertex layout
+(`+0x6C`, through `0x0060EFB0`, which passes `layout+0x14`), vertex buffer (`+0x70`) and index buffer (`+0x78`).
+The owner held float values where its buffer belongs (`+0x70` = `0x3FC00000`), and its layout at `0x06317F00` held
+DXT blocks: both were freed memory used again. Apex Radiance's hook only forwarded the call; a d3d9 runtime given the
+same pointer reads it too.
+
+Draw owners are shared and counted (`[entry+8]` in a map, `0x00A89150` to `0x00A891CA`); the last release destroys
+the owner (`0x00A85DF0`) and marks only the releasing level for a rebuild (`+0x260`, rebuilt by `0x00A8A820`).
+ts3native's `VbOwnerDelay` frees those owners 2000 ms after their destructor and clears `+0x70`, and redirects the one
+call of the alias copy `0x00A89030` (`0x00A89696`). Which level kept the pointer, and for how long, is not
+established: a level not drawn for more than the delay and drawn again would match the dump, but this is unproven.
+Apex's floor hooks (`FloorSetThunk`, `FloorRemoveThunk`) only note the level, and Lot Visibility does not touch floors.
+No fix was made then (see 2026-12-05): skipping only the declaration would leave the same owner's buffer to fail next. Windows logged
+16 game crashes in 14 days on that machine, most jumping to addresses that are not code; whether they share this cause
+is unknown, as only the last one left a dump.
+
+### 2026-12-05: the same crash in Build mode, and a guard on the game's draw inputs
+
+A second game under the bridge closed 4 s after entering Build mode (4.3.6, ts3native with `VbOwnerDelay=1`). Same
+site: the bridge client's `SetVertexDeclaration` read `0xEEEFF11F` through Apex Radiance's hook. The floor callback
+`0x00A84D00` (called from `0x00A84D1B`) passed the vertex layout at `0xF12E2700`, which held DXT-like data; its `+0x14`
+was `0xEEEFF0CF`. This time the draw owner itself was alive (vtable `0x00FF658C`): only its layout had been freed and
+reused, which matches ts3native freeing the owner 2000 ms after its destructor while the layout goes at once.
+
+Fix: under the bridge, Apex's trace hooks on `SetVertexDeclaration`, `SetStreamSource` and `SetIndices` check each
+object set on the device (`CrashReport::PlausibleObject`: aligned, readable, a vtable whose first entry is code in a
+loaded image). A call with an object that fails it is refused (`D3DERR_INVALIDCALL`); one from the game's own code
+also marks that input dead; a later valid call of the same input clears it (`SetFVF` clears the declaration). While an input is
+dead, `DrawPrimitive`, `DrawIndexedPrimitive` and the `UP` draws called from the game return `D3D_OK` without drawing,
+so the floor piece is skipped for that frame instead of handing freed memory to the bridge. Each case is logged
+(`[CrashTrace]`, the first 4 and every 1000th). The 2026-12-02 dump, where the buffer was freed too, is covered by
+the `SetStreamSource` check. Checked offline (`tools/crash_trace_test`, `0xEEEFF0CF` is refused); not yet seen in game.
+
+### 2026-12-07: several rewind snapshots in slots
+
+A test host that runs jobs in more than one world, or from more than one start point, paid a world load for every
+change of start state, because the server held one snapshot. Patch 0017 names a slot in bits 8-15 of the rewind Op,
+so the host keeps one snapshot per start state and rewinds to any of them. Slots share unchanged objects through
+per-object versions instead of copying the whole device state per slot, and a destroy stays deferred while any slot
+holds the object. Past `rewindMaxKeptMB` the slot used longest ago goes first; an Op to a released slot fails and changes
+nothing, so the host falls back to a load.
+
+In game, two slots across a world load passed eight runs in a row. Three worlds held at once passed the limit at the
+third snapshot, and the server released the first slot as designed. The kept objects use both the server's memory and
+video memory (about 10 GB and 6.7 GB of an 8 GB card with three worlds), so the default limit stays at 4096 MB: in
+practice two worlds per game process.

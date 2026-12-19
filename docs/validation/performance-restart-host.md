@@ -21,9 +21,9 @@ The feature is described in [features/performance/restart-host.md](../features/p
 | 2026-11-14 | branch `release/4.0.0`, uncommitted | `installer/ApexSetup.Tests` | all pass, the *Restart host* checks included | none |
 | 2026-11-14 | branch `release/4.0.0`, uncommitted | `tools/restart_host_test`; `ts3wrap.vcxproj` Release x64; `restart_host.cpp` compiled alone (x86, `/W4`) | checks pass; built | none |
 | 2026-11-14 | branch `release/4.0.0`, uncommitted (bridge wait, Steam retry, EA app message, handoff wait, crash check) | `tools/restart_host_test`; `ts3wrap.vcxproj` Release x64; `restart_host.cpp` compiled alone (x86, `/W4`) | 24 checks pass; built | none |
+| 2026-11-26 | branch `feature/restart-exact-save-1126` (the save the game wrote) | `tools/restart_host_test`; `tools/development/build.ps1 -Flavor Public`; `check.ps1 -Suite Smoke` | 33 checks pass; built (`ApexRadiance.asi`, `ts3wrap.exe`); CPU Smoke suite passed | none |
 | 2026-11-26 | branch `feature/oop-helper` | `tools/oop_helper_test`; `tools/development/build.ps1 -Flavor Public` | all checks pass, round trip 7 us; `ApexRadiance.asi` and `ts3wrap.exe` built | none |
 | 2026-11-26 | branch `feature/oop-plugin-host` | `tools/oop_helper_test`; `tools/development/build.ps1 -Flavor Public`; `dumpbin /exports` | all checks pass, the plugin cases included; `ApexRadiance.asi` (four `ApexOop_` exports) and `ts3wrap.exe` built | none |
-| 2026-11-26 | branch `feature/restart-exact-save-1126` (the save the game wrote) | `tools/restart_host_test`; `tools/development/build.ps1 -Flavor Public`; `check.ps1 -Suite Smoke` | 33 checks pass; built (`ApexRadiance.asi`, `ts3wrap.exe`); CPU Smoke suite passed | none |
 
 ## In-game test plan
 

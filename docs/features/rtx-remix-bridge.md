@@ -8,7 +8,7 @@ worlds. Apex Radiance detects the bridge on its own and runs under it with every
 
 | | |
 |---|---|
-| Availability | Released in 3.0.0 as a separate download (`Apex-Radiance-RTX-Remix-bridge.zip`). Its `dxvk.conf` with `d3d9.countLosableResources = False` (no freeze on a switch to exclusive fullscreen or a new resolution): published again after 3.0.0. A folded install guide in Settings > Compatibility, the uncompressed-textures card and Fullscreen as Borderless under the bridge: Released in 3.1.0. Patches 0011 to 0013, Apex's guard for the old client's vertex input, the bridge logs in captures and the bridge's own Nexus file: Released in 3.1.1. Changed in 3.1.2: its `dxvk.conf` no longer forces 16x anisotropic filtering (`d3d9.samplerAnisotropy`), which marred specular on hair and other glossy textures; filtering follows the game's and the driver's settings. Patch 0014 (a new client copy starts zeroed): Released in 3.2.0. Turbo Simulation Engine's second device answered with the game's: Released in 3.2.2; with the device Apex draws on (no crash when the first device was a released probe): Released in 4.0.8 |
+| Availability | Released in 3.0.0 as a separate download (`Apex-Radiance-RTX-Remix-bridge.zip`). Its `dxvk.conf` with `d3d9.countLosableResources = False` (no freeze on a switch to exclusive fullscreen or a new resolution): published again after 3.0.0. A folded install guide in Settings > Compatibility, the uncompressed-textures card and Fullscreen as Borderless under the bridge: Released in 3.1.0. Patches 0011 to 0013, Apex's guard for the old client's vertex input, the bridge logs in captures and the bridge's own Nexus file: Released in 3.1.1. Changed in 3.1.2: its `dxvk.conf` no longer forces 16x anisotropic filtering (`d3d9.samplerAnisotropy`), which marred specular on hair and other glossy textures; filtering follows the game's and the driver's settings. Patch 0014 (a new client copy starts zeroed): Released in 3.2.0. Turbo Simulation Engine's second device answered with the game's: Released in 3.2.2; with the device Apex draws on (no crash when the first device was a released probe): Released in 4.0.8. Freed draw inputs from the game refused (the floor crash in Build mode): Released in 4.3.7 |
 | Default | Not installed |
 | Menu | Settings > Compatibility: *RTX Remix bridge: Installed* when it runs; while DXVK runs inside the game, the bridge is offered under *Optional* |
 | Configuration | `bridge.conf` (in `Game\Bin` and in `Game\Bin\.trex`) and `dxvk.conf` (in `Game\Bin`); nothing in `ApexRadiance.toml` |
@@ -147,6 +147,7 @@ patches in order and builds x86 and x64 with meson; `package.ps1` makes the zip.
 | 0014 | A new client copy starts zeroed: the client made a texture level's CPU copy under 64 KB with `new[]` and left it uninitialized, while a new d3d9 or DXVK texture starts zeroed. The game writes part of a lot's terrain overlay weights (64x64 A8R8G8B8) and uploads the rest as it is, so the rest held heap leftovers and some lots drew their ground black on some loads (painting the terrain there painted black). Measured with the in-game runner on the save that opens on such a lot: black on 4 of 4 loads before, right on 4 of 4 after |
 | 0015 | `rewindMode` (off): rewind mode for test harnesses, see below |
 | 0016 | The server's DXVK reads the `dxvk.conf` next to the client `d3d9.dll`: the client sets `DXVK_CONFIG_FILE` to it before starting the server, unless the variable is already set. DXVK looks for `dxvk.conf` in the working folder, and the server inherits the folder the game was started from, so a start from another folder (a shortcut, a launcher or a command line elsewhere) reported the real card's id, and the game reset `Options.ini` for the new `lastdevice` |
+| 0017 | Rewind mode slots: several snapshots held at once, see Rewind mode below |
 
 ### Diagnostics
 
@@ -155,9 +156,9 @@ patches in order and builds x86 and x64 with meson; `package.ps1` makes the zip.
   `NvRemixBridge_d3d9.log` (the server's DXVK) and `TS3W_d3d9.log` (DXVK in-process). A log over 8 MB keeps its last
   8 MB. They are copied on a background thread; `About this capture.txt` lists them with their size and last write
   time (`CopyBridgeLogs`, `features/captures.cpp`).
-- **No-scene frame trace** (`features/no_scene_trace.cpp`): armed with every recording under the bridge (and in the
-  development build). For frames whose back buffer gets fewer than 4 depth-tested draws (loading screens, the save
-  screen), up to 300 per recording, `Recording.txt` ends with a `[no-scene]` section: per frame the state at its start,
+- **No-scene frame trace** (`features/no_scene_trace.cpp`): armed with every recording (under the bridge only
+  until 4.3.1). For frames whose back buffer gets fewer than 4 depth-tested draws (loading screens, the save
+  screen), the first 100 per recording, then one in 10, at most 400, `Recording.txt` ends with a `[no-scene]` section: per frame the state at its start,
   then each `SetRenderTarget(0)`, `SetViewport`, `StretchRect` or `ColorFill` into the back buffer, back-buffer
   `Clear` and back-buffer draw with the viewport, scissor, FVF or vertex declaration (with its position element,
   `POSITIONT` or `POSITION`), shaders and, for `DrawPrimitiveUP` / `DrawIndexedPrimitiveUP`, the first vertex and the
@@ -183,6 +184,22 @@ patches in order and builds x86 and x64 with meson; `package.ps1` makes the zip.
   before their work and give it back after `Apply` (`ExtraHooks::MarkVertexInput` / `RestoreVertexInput`). A game state
   block that applies a declaration after a `SetFVF` is still not seen, and the restore would put that FVF back (the
   game is not known to use state blocks; unverified).
+- **Freed draw inputs refused** (`framework/d3d9_extra_hooks.cpp`, `ExtraHooks::GameDrawSkipped`): under the bridge,
+  every vertex declaration, vertex buffer and index buffer set on the device is checked before the client gets it
+  (`CrashReport::PlausibleObject`: aligned, readable, a vtable whose first entry is code in a loaded image; vtables seen
+  are cached). One that fails is refused with `D3DERR_INVALIDCALL`. When the call came from the game's own code it also
+  marks that input dead until the game sets a valid one (`SetFVF` clears the declaration), and the game's draws return
+  `D3D_OK` without drawing while an input is dead (`UP` draws only for the declaration). The lot floor renderer can
+  hand freed draw data when ts3native's `VbOwnerDelay` frees its draw owners after their layout; the bridge client read
+  the freed memory and the game closed. That floor piece is now skipped for the frame. `[CrashTrace]` logs the first 4
+  cases and every 1000th.
+- **No persistent state blocks for Night Lights' GPU passes** (`features/pass_state.h`): under the bridge, the RT lamp
+  and ground-shade passes save the device state with `Get*` calls (which hold a reference to every buffer, texture and
+  shader) and put it back by hand, instead of a persistent `D3DSBT_ALL` state block. A game crash under
+  the bridge was the game's `SetStreamSource` releasing a stream-0 binding the bridge client held as a corrupt value;
+  no Apex `Get`/`Set` of stream sources was unbalanced, and the client implements state blocks itself, so a block that
+  keeps a buffer without a reference and gives it back after the game freed it fits the crash (unproven). Without the
+  bridge the state blocks are unchanged.
 
 ### Game addresses (Steam 1.67.2)
 
@@ -256,6 +273,17 @@ kept and refuse every rewind to it, before anything changes.
   failed part-way: the D3D9 state is undefined, the host ends the game, and every later Op answers the same). Each
   answer carries eight numbers: objects kept, to revive, to drop, buffers and surfaces with kept contents, the memory
   kept alive in KB, cursor commands since the snapshot, and whether the server refuses a rewind.
+- **Slots (patch 0017).** Bits 8-15 of an Op name a slot, so a host can hold several snapshots of one game and rewind
+  to any of them, in any order. Op 1 into a new slot keeps the others, and into a held slot it replaces that slot.
+  Op 4 lets one slot go. Each slot has its own handle tables, device state, render target copies, query results and
+  data queue positions. Each write gives its object a new version, and a slot keeps a copy of the contents only while
+  the object still holds that slot's version, so slots share the objects nobody wrote. A rewind writes back only what
+  differs from its slot, and the other slots keep what they still need first. A destroy stays deferred while any slot
+  holds the object, and an object made after one slot's snapshot but alive at another's waits for that slot instead
+  of being released. `rewindMaxKeptMB` counts all slots together. Past it the slot an Op named longest ago is let go
+  first, and every slot is given up only when the current one alone is past it. A refusal while a snapshot is taken
+  gives only that slot up, and any later refusal gives every slot up. The client's cooperation block says version 2. A host sends slot
+  bits only to such a client, and an Op without them uses slot 0.
 
 Refused by design, with the reason in `bridge64.log`: a multisampled render target or depth surface (a copy may
 resolve its samples), a depth surface the D3D9 library does not copy, a draw that reads a depth surface made with

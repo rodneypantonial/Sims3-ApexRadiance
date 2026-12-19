@@ -139,7 +139,9 @@ public static class GameSettings
 
     static string BinCopies(string bin) => Path.Combine(Manifest.DirOf(bin), "game settings");
     // (not in Scan.ApexDir, which changes with the installed ASI)
-    static string DocsCopies(string docs) => Path.Combine(docs, "Apex Radiance", "game settings");
+    // (the folder older versions used while a move to Backups left the first copy in it: that copy is the one to keep)
+    internal static string DocsCopies(string docs) => Path.Combine(docs, "Apex Radiance", "game settings") is var old && Directory.Exists(old) && Directory.EnumerateFileSystemEntries(old).Any()
+        ? old : Backups.Of(docs, Backups.GameSettings);
     internal static void KeepBin(string path, string bin) => Keep(path, BinCopies(bin));
     // a file of Game\Bin, and what was written: one that is something else at the restore was edited since, as is one that
     // was something else before a later write (no note of it then)
@@ -164,7 +166,7 @@ public static class GameSettings
     }
 
     // the file as it was before the launcher's first change; a later change keeps that first copy
-    static void Keep(string path, string dir)
+    internal static void Keep(string path, string dir)
     {
         var copy = Path.Combine(dir, Path.GetFileName(path));
         if (File.Exists(copy)) return;
@@ -220,8 +222,18 @@ public static class GameSettings
     {
         foreach (var s in All.Where(s => Path.GetFileName(PathOf(s.File, "x", "x")).Equals(name, StringComparison.OrdinalIgnoreCase)))
             if (s.Read(was) is { } v && s.Read(text) is { } n && !Same(v, n)) text = s.With(text, v);
+        // the graphics card fix (DeviceCard): the card line it added, and the video memory it assumed, as they were
+        if (name.Equals("GraphicsCards.sgr", StringComparison.OrdinalIgnoreCase))
+        {
+            var before = was.Split('\n').Select(l => l.TrimEnd('\r')).ToHashSet();
+            text = string.Join('\n', text.Split('\n').Where(l => !(Regex.IsMatch(l, @"^\s*card\s+0x") && !before.Contains(l.TrimEnd('\r')))));
+        }
+        if (name.Equals("GraphicsRules.sgr", StringComparison.OrdinalIgnoreCase) && TextureMemory.Match(was) is { Success: true } old)
+            text = TextureMemory.Replace(text, m => m.Groups[1].Value + old.Groups[2].Value, 1);
         return text;
     }
+
+    static readonly Regex TextureMemory = new(@"^(\s*if\s*\(\s*\$textureMemory\s*==\s*0\b[^\n]*\n\s*seti\s+textureMemory\s+)(\d+)", RegexOptions.Multiline);
 
     static void Drop(string dir)
     {
@@ -280,10 +292,13 @@ public static class GameSettings
     static (List<string> Lines, int At, int End) Section(string text, string section)
     {
         var lines = text.Split('\n').ToList();
-        var at = lines.FindIndex(l => l.Trim().Equals($"[{section}]", StringComparison.OrdinalIgnoreCase));
+        var at = lines.FindIndex(l => IsHeader(l, section));
         var end = at < 0 ? -1 : lines.FindIndex(at + 1, l => l.TrimStart().StartsWith('['));
         return (lines, at, end < 0 ? lines.Count : end);
     }
+    // [section], in any case, with a comment after it or not (TOML and INI both allow one)
+    internal static bool IsHeader(string line, string section) =>
+        line.Split('#', ';')[0].Trim().Equals($"[{section}]", StringComparison.OrdinalIgnoreCase);
     static Regex KeyLine(string key) => new(@"^([ \t]*" + Regex.Escape(key) + @"[ \t]*=[ \t]*)([^;#\r]*?)(\s*([;#].*)?)$", RegexOptions.IgnoreCase);
 
     internal static string? IniValue(string text, string section, string key)
@@ -292,7 +307,7 @@ public static class GameSettings
         return at >= 0 && lines.FindIndex(at + 1, end - at - 1, l => KeyLine(key).IsMatch(l)) is >= 0 and var i ? KeyLine(key).Match(lines[i]).Groups[2].Value : null;
     }
 
-    static string WithoutIni(string text, string section, string key)
+    internal static string WithoutIni(string text, string section, string key)
     {
         var (lines, at, end) = Section(text, section);
         if (at >= 0) for (var i = end - 1; i > at; i--) if (KeyLine(key).IsMatch(lines[i])) lines.RemoveAt(i);

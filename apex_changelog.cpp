@@ -19,6 +19,214 @@ constexpr const char* k407Improved[] = {
     "RTX Remix bridge: the game keeps its graphics settings on every start",
     nullptr};
 
+constexpr const char* k4318Fixed[] = {
+    "Apex Launcher goes back from a beta when you choose Stable and apply",
+    nullptr};
+
+constexpr const char* k4317Added[] = {
+    "Lot detail leaves lots unloaded by a newer Sims 3 Modernization as distant models",
+    nullptr};
+
+constexpr const char* k4316Added[] = {
+    "Apex Launcher 2.6.1: Open mod files with Apex Launcher can be turned off in Settings",
+    nullptr};
+
+constexpr const char* k4315Added[] = {
+    "Apex Launcher 2.6.0: Beta versions of Apex Radiance in Settings bring new versions early",
+    nullptr};
+
+constexpr const char* k4314Fixed[] = {
+    "Apex Launcher 2.5.20: a Sims 3 Modernization update adds its new settings and keeps the ones you changed",
+    nullptr};
+
+constexpr const char* k4312Fixed[] = {
+    "Apex Launcher 2.5.19: a conflict with a merged package names the mods in it that the conflict is about",
+    nullptr};
+
+constexpr const char* k4311Fixed[] = {
+    "Apex Launcher 2.5.18: a small mod whole inside a bigger one is the only copy offered to turn off",
+    nullptr};
+
+constexpr const char* k4310Fixed[] = {
+    "Lot ground light carries on past the lot border when another mod replaces the game's lot shader",
+    "Apex Launcher 2.5.17: Send logs counts captures by their zipped size, so light captures fit",
+    nullptr};
+
+constexpr const char* k439Fixed[] = {
+    "Lot floors are never drawn from pieces the game has already freed",
+    nullptr};
+
+constexpr const char* k438Fixed[] = {
+    "Ambient Occlusion and Depth Blur see the map view again with Sims3SettingsSetter",
+    "Apex Launcher 2.5.16: Open this save again offers the ready updates",
+    nullptr};
+
+constexpr const char* k437Improved[] = {
+    "Apex Launcher 2.5.15: Mods, Saves and the Gallery show changes made outside by themselves",
+    "Apex Launcher 2.5.15: a merge in parts also splits script mods, so big folders merge",
+    "Apex Launcher 2.5.15: a calm sketch of Home while the launcher starts",
+    "Freeze logs say where the game stopped drawing",
+    nullptr};
+
+constexpr const char* k437Fixed[] = {
+    "RTX Remix bridge: Build mode no longer crashes the game on a lot's floor",
+    "Apex Launcher 2.5.15: Home says Playing only while the game is open",
+    "Apex Launcher 2.5.15: the Modernization channel switch always shows Apply or says why not",
+    "Apex Launcher 2.5.15: picking another place in Mods clears the search",
+    nullptr};
+
+constexpr const char* k436Improved[] = {
+    "Apex Launcher 2.5.5: the duplicate script warning names each copy's folder and which to keep",
+    "Apex Launcher 2.5.5: Health says when Tiny UI Fix must run again for an updated mod",
+    "Apex Launcher 2.5.5: Health warns when MonoPatcher's package is missing from Mods",
+    "Apex Launcher 2.5.5: a mod row with several findings shows how many there are",
+    nullptr};
+
+constexpr const char* k436Fixed[] = {
+    "Apex Launcher 2.5.5: identical scripts in CC objects or Tiny UI Fix copies no longer warn",
+    "Apex Launcher 2.5.5: ignoring a duplicate script in Health also clears its mark in Mods",
+    "Apex Launcher 2.5.5: MonoPatcher and Sims 3 Modernization packages are never installed twice",
+    "Apex Launcher 2.5.5: your own copy of a component package is kept and never deleted",
+    nullptr};
+
+constexpr const char* k435Improved[] = {
+    "Crash reports name the script mod that was running when the game crashed",
+    "Apex Launcher 2.5.4: a report includes your mods, their duplicates and the merge logs",
+    "Apex Launcher 2.5.4: Health shows mods installed twice, and the conflict check is much faster",
+    nullptr};
+
+constexpr const char* k435Fixed[] = {
+    "Apex Launcher 2.5.4: turning on, profiles, merges and adding never load a mod twice",
+    "Apex Launcher 2.5.4: choosing another backups folder never deletes the backups in it",
+    "Apex Launcher 2.5.4: trimming old backups always keeps each save's newest copy",
+    "Apex Launcher 2.5.4: a damaged save is never backed up over a good copy",
+    "Apex Launcher 2.5.4: cleaning a save starts with safe choices, and caches stay per game",
+    nullptr};
+
+constexpr const char* k434Improved[] = {
+    "Shaders: effects from the packs on ReShade's list give the same picture as in ReShade",
+    "Shaders: presets read their settings, values and shader order as ReShade does",
+    "Shaders: float textures and .cube LUTs load as in ReShade, so CubeLUT1D runs",
+    "Shaders: an effect that cannot run in The Sims 3 is set aside much sooner",
+    "Apex Launcher 2.5.3: a report asks what happened before it is sent",
+    nullptr};
+
+constexpr const char* k434Fixed[] = {
+    "Shaders: CRT-Royale, mdapt and effects with DDS images run as in ReShade",
+    "Shaders: RSRetroArch's Technicolor is no longer swapped for the built-in one",
+    nullptr};
+
+constexpr const char* k433Improved[] = {
+    "Shaders: a shaded interface gets the whole preset, as in ReShade",
+    nullptr};
+
+constexpr const char* k433Fixed[] = {
+    "Shaders: the look stays on in Edit Town, its Processing screen and lot editing",
+    "Shaders: Deband or SMAA in a preset no longer leaves the interface unshaded",
+    nullptr};
+
+constexpr const char* k432Improved[] = {
+    "Apex Launcher: Health checks your mods again in a moment after a change, with a progress bar",
+    "Crash reports say more about each crash, and the last ten are kept",
+    nullptr};
+
+constexpr const char* k432Fixed[] = {
+    "Apex Launcher: Give priority moves the mod you chose, not the other one",
+    "Apex Launcher: switching priority quickly no longer leaves two mods in one folder",
+    nullptr};
+
+constexpr const char* k431Added[] = {
+    "Report a problem: each game starts a report that your captures fill on their own",
+    "Report a problem: Record a video too adds a video to a recording",
+    nullptr};
+
+constexpr const char* k431Improved[] = {
+    "Report a problem: a clearer page that says when to use each capture",
+    "Report a problem: captures work with Night Lights off too",
+    "The menu comes back when a recording ends",
+    "Saved reports: when each was made, with Send, Open and Delete on each",
+    "Looks: SMAA, Deband and other ReShade effects run as they do in ReShade",
+    nullptr};
+
+constexpr const char* k431Fixed[] = {
+    "Looks no longer flickers while Edit Town loads",
+    "Fewer crashes with Night Lights under the RTX Remix bridge",
+    "The S3PP question no longer asks again about Short Wait Spin once it is off",
+    "Apex Launcher installs its update after staying open for days",
+    nullptr};
+
+constexpr const char* k430Added[] = {
+    "Apex Launcher: report a problem with your logs and captures in one place",
+    "Apex Launcher: Your reports shows when a developer sees, answers or fixes one",
+    "Report a problem: Send on a capture opens it in Apex Launcher, ready to go",
+    nullptr};
+
+constexpr const char* k430Improved[] = {
+    "Report a problem: Detailed log adds more lines for a hard problem",
+    "Apex Launcher sends the RTX Remix and game logs too, with your names hidden",
+    nullptr};
+
+constexpr const char* k430Fixed[] = {
+    "The S3SS uncompressed textures question shows once, and again after a change",
+    "Apex Launcher: the tray icon comes back after Windows Explorer restarts",
+    "Game speed and pause work after starting a world from Apex Launcher",
+    "Some lots no longer crash the game while their lights load",
+    nullptr};
+
+constexpr const char* k423Improved[] = {
+    "Apex Launcher: Add mods leads a merge's details, beside Split, on/off and delete",
+    "Apex Launcher: Esc goes back from a mod inside a merge, and the keyboard stays in place",
+    nullptr};
+
+constexpr const char* k423Fixed[] = {
+    "Apex Launcher: a long merge's list of mods scrolls to its last mod",
+    "Apex Launcher: a desktop shortcut you deleted is no longer made again at every start",
+    nullptr};
+
+constexpr const char* k422Fixed[] = {
+    "EA app version: worlds no longer open without a household or with time stopped",
+    nullptr};
+
+constexpr const char* k421Fixed[] = {
+    "Apex Launcher: a merge's original mods sit right in its backup folder",
+    nullptr};
+
+constexpr const char* k420Added[] = {
+    "Apex Launcher: each save can keep its own mod profile, game options and graphics",
+    "Apex Launcher: every backup sits in one folder, outside Mods",
+    nullptr};
+
+constexpr const char* k420Improved[] = {
+    "Apex Launcher: merging asks about conflicts and script mods first, so every mod goes in",
+    "Apex Launcher: the Mods search finds a merge by the mods inside it",
+    nullptr};
+
+constexpr const char* k420Fixed[] = {
+    "Apex Launcher: Open this save again reopens the save you were playing",
+    nullptr};
+
+constexpr const char* k419Added[] = {
+    "Apex Launcher: worlds install without administrator, and world sets go in whole",
+    nullptr};
+
+constexpr const char* k419Improved[] = {
+    "Apex Launcher: backups and save changes keep the data mods store for each save",
+    nullptr};
+
+constexpr const char* k419Fixed[] = {
+    "Turning the camera with the right mouse button starts at once",
+    "TS3Wrap opens again the save the game just wrote",
+    "The EA app version no longer starts paused, even from an older Apex Launcher",
+    nullptr};
+
+constexpr const char* k418Fixed[] = {
+    "Color, Ambient Occlusion and Edge Smoothing come on at once when a save opens straight from Apex Launcher",
+    nullptr};
+
+constexpr const char* k418Improved[] = {
+    "Apex Launcher: when the game has to be closed, it names what is still open",
+    nullptr};
+
 constexpr const char* k417Improved[] = {
     "Apex Launcher: its own update joins the update button beside Play, with no window of its own",
     nullptr};
@@ -896,6 +1104,30 @@ constexpr const char* k256Improved[] = {"Rendering optimizations are on by defau
 constexpr const char* k256Fixed[] = {"Street lamps outside lots update the lighting after their color changes", nullptr};
 
 constexpr Release kReleases[] = {
+    {"4.3.18", "2026-12-14", nullptr, nullptr, k4318Fixed, "Leaving the beta channel puts the stable version back"},
+    {"4.3.17", "2026-12-14", k4317Added, nullptr, nullptr, "Lots that Sims 3 Modernization unloads can keep their distant look"},
+    {"4.3.16", "2026-12-14", k4316Added, nullptr, nullptr, "Apex Launcher: keep your .package files as they are"},
+    {"4.3.15", "2026-12-14", k4315Added, nullptr, nullptr, "Apex Launcher: try new versions early with the beta channel"},
+    {"4.3.14", "2026-12-10", nullptr, nullptr, k4314Fixed, "Apex Launcher: Sims 3 Modernization updates bring new settings and keep yours"},
+    {"4.3.12", "2026-12-06", nullptr, nullptr, k4312Fixed, "Apex Launcher: conflicts with a merge name the mods inside it"},
+    {"4.3.11", "2026-12-06", nullptr, nullptr, k4311Fixed, "Apex Launcher: a mod already inside another is named as the one to turn off"},
+    {"4.3.10", "2026-12-06", nullptr, nullptr, k4310Fixed, "Lot ground: night light carries on past the lot border with shader mods"},
+    {"4.3.9", "2026-12-06", nullptr, nullptr, k439Fixed, "Lot floors: no more crash right after the game rebuilds them"},
+    {"4.3.8", "2026-12-05", nullptr, nullptr, k438Fixed, "Ambient Occlusion: the map view gets its soft shade back"},
+    {"4.3.7", "2026-12-05", nullptr, k437Improved, k437Fixed, "RTX Remix bridge: no more crash on a lot's floor in Build mode"},
+    {"4.3.6", "2026-12-05", nullptr, k436Improved, k436Fixed, "Apex Launcher 2.5.5: duplicate script warnings only for real conflicts"},
+    {"4.3.5", "2026-12-04", nullptr, k435Improved, k435Fixed, "Apex Launcher 2.5.4: never loads a mod twice, and keeps your saves safer"},
+    {"4.3.4", "2026-12-04", nullptr, k434Improved, k434Fixed, "Shaders: every pack on ReShade's list looks as it does in ReShade"},
+    {"4.3.3", "2026-12-03", nullptr, k433Improved, k433Fixed, "Shaders: presets look as they do in ReShade, and stay on in Edit Town"},
+    {"4.3.2", "2026-12-03", nullptr, k432Improved, k432Fixed, "Apex Launcher 2.5.2: mod priority you can switch back and forth"},
+    {"4.3.1", "2026-12-02", k431Added, k431Improved, k431Fixed, "Apex Launcher 2.5.1: a report that fills itself while you play"},
+    {"4.3.0", "2026-12-02", k430Added, k430Improved, k430Fixed, "Apex Launcher 2.5.0: report a problem without leaving the launcher"},
+    {"4.2.3", "2026-12-01", nullptr, k423Improved, k423Fixed, "Apex Launcher 2.4.2: Add mods in a merge's details, and a list that scrolls to the end"},
+    {"4.2.2", "2026-12-01", nullptr, nullptr, k422Fixed, "The EA app version always opens your worlds ready to play"},
+    {"4.2.1", "2026-11-30", nullptr, nullptr, k421Fixed, "Apex Launcher 2.4.1: merge backups without folders inside folders"},
+    {"4.2.0", "2026-11-30", k420Added, k420Improved, k420Fixed, "Apex Launcher 2.4.0: each save with its own experience, and every backup in one place"},
+    {"4.1.9", "2026-11-30", k419Added, k419Improved, k419Fixed, "Apex Launcher 2.3.8: worlds without administrator, and a camera that turns at once"},
+    {"4.1.8", "2026-11-30", nullptr, k418Improved, k418Fixed, "Apex Launcher 2.3.7: names what is still open when the game has to be closed"},
     {"4.1.7", "2026-11-26", nullptr, k417Improved, nullptr, "Apex Launcher 2.3.6: its own update sits with the others beside Play"},
     {"4.1.6", "2026-11-26", nullptr, nullptr, k416Fixed, "Apex Launcher 2.3.5: saves opened on the EA app version run normally"},
     {"4.1.5", "2026-11-26", nullptr, k415Improved, nullptr, "Apex Launcher 2.3.4: the note that the game closed on its own can be closed"},

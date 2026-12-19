@@ -29,7 +29,7 @@ public static class Compat
         string B(string n) => Path.Combine(bin, n);
         var mods = Path.Combine(docs, "Mods");
         var packages = Directory.Exists(mods)
-            ? Directory.EnumerateFiles(mods, "*.package", SearchOption.AllDirectories).Select(p => Path.GetRelativePath(mods, p)).ToList()
+            ? Directory.EnumerateFiles(mods, "*.package", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Select(p => Path.GetRelativePath(mods, p)).ToList()
             : new List<string>();
 
         // leftovers that load Apex twice (README: remove S3SSApex.asi); moved to the backup folder
@@ -131,6 +131,9 @@ public static class Compat
         if (s.MonoPatcher && !File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "vcruntime140.dll")))
             f.Add(new(Severity.Warning, "MonoPatcher needs the Microsoft Visual C++ Redistributable (x86). It is not installed. Install it, then check again.", Array.Empty<string>(),
                 Link: "https://aka.ms/vs/17/release/vc_redist.x86.exe"));
+        // its ASI without its package (the player's own copy, which the launcher left in place of its own, was turned off or deleted)
+        if (s.MonoPatcher && !packages.Any(p => Path.GetFileName(p).StartsWith("ld_MonoPatcher", StringComparison.OrdinalIgnoreCase)))
+            f.Add(new(Severity.Warning, "MonoPatcher's package is not in the Mods folder, so script mods that need MonoPatcher don't work. Use Repair or remove to put it back.", Array.Empty<string>()));
 
         // Sims3Performance's ShortWaitSpin patches the same wait imports as S3SS's AdaptiveWait (sims3-modernization docs/69);
         // its ThreadStackDiet composes with ts3native's [ThreadStack]. Another mod's file: changed on Apply, or by Install when

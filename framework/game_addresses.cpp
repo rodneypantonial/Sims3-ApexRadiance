@@ -250,6 +250,8 @@ constexpr Info kInfo[] = {
     {"LotLodScoring", 0x00C6C290},
     {"LotDetailRequest", 0x00AC20E0},
     {"LotVisibilityCameraBiasJZ", 0x00C63015},
+    {"LotMetricCall", 0x00C6C5D7},
+    {"LotMetric", 0x00C62D80},
     {"WorldManagerPtr", 0x011ECBC4},
     {"TerrainUpdateCall", 0x00C6D68C},
     {"BakeColourSite", 0x00C2950F},
@@ -394,6 +396,7 @@ constexpr Info kInfo[] = {
     {"StblClear", 0x0059AF00},
     {"StblAdd", 0x0059B190},
     {"StblRebuild", 0x0059BDE0},
+    {"MonoInterpTls", 0x011F4160},
 };
 static_assert(std::size(kInfo) == static_cast<size_t>(Id::Count), "kInfo must list every Id in order");
 
@@ -665,6 +668,9 @@ const Entry kTable[] = {
     // ---- Lot visibility override: camera-view distance bias JZ -> JMP ----
     {Id::LotVisibilityCameraBiasJZ, K::Sig, W::Text, None, 0,
      {{"74 ?? F3 0F 10 44 24 08 F3 0F 5C 87 E0 00 00 00 F3 0F 11 44 24 08 D9 44 24 08 5F 5E 8B E5 5D C2 0C 00", 0, M::At}, NOSIG}},
+    // ---- Clouded lot skip: the lot scoring's only CALL of the lot metric (push &raw, lot, point; ecx = WorldManager) ----
+    {Id::LotMetricCall, K::Sig, W::Text, None, 0, {{"8B 45 0C 0F 57 C0 8D 54 24 40 52 57 50 8B CB F3 0F 11 44 24 4C E8", 21, M::At}, NOSIG}},
+    {Id::LotMetric, K::Target, W::Text, Id::LotMetricCall, 0, {NOSIG, NOSIG}},
     // ---- Local terrain relight (docs/features/night-lighting/terrain-relight.md): the WorldManager global from the store in
     //      FUN_00c6cf80 ("lea ecx,[ebp+9Ch]; mov [global],ebp; call"), alternate: the clear in FUN_00c6b500; the terrain link ----
     {Id::WorldManagerPtr, K::Sig, W::Image, None, 0, {{"8D 8D 9C 00 00 00 89 2D ?? ?? ?? ?? E8", 8, M::Dword}, {"51 53 56 33 DB 8B F1 89 1D ?? ?? ?? ?? 8B 8E 6C 01 00 00", 9, M::Dword}}},
@@ -820,6 +826,8 @@ const Entry kTable[] = {
     {Id::StblClear, K::Sig, W::Text, None, 0, {{"56 8B 71 48 57 8D 79 48 3B F7 74 ?? 8D 64 24 00 8B 4E 18 85 C9 74 ?? 8B 01 8B 50 04 FF D2 C7 46 18 00 00 00 00 8B 36 3B F7", 0, M::At}, NOSIG}},
     {Id::StblAdd, K::Sig, W::Text, None, 0, {{"83 EC 30 53 55 56 57 8B D9 E8 ?? ?? ?? ?? 33 ED 3B C5 0F 84 ?? ?? ?? ?? 8B 7C 24 44", 0, M::At}, NOSIG}},
     {Id::StblRebuild, K::Sig, W::Text, None, 0, {{"83 EC 34 55 57 8B E9 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 FF 3B C7 75 08 5F 32 C0 5D 83 C4 34 C3", 0, M::At}, NOSIG}},
+    // call [TlsAlloc]; push 0; push eax; mov [index], eax; call [TlsSetValue]; push ...
+    {Id::MonoInterpTls, K::Sig, W::Image, None, 0, {{"FF 15 ?? ?? ?? ?? 6A 00 50 A3 ?? ?? ?? ?? FF 15 ?? ?? ?? ?? 68", 10, M::Dword}, NOSIG}},
 };
 // clang-format on
 #undef NOSIG
@@ -853,6 +861,7 @@ const Group kGroups[] = {
     {"RoomSolveShare", {Id::RoomSolveCall, Id::RoomSolve, Id::LotPassRendererCall, Id::LotRendererUpdate, Id::WorldManagerPtr, Id::PriorityLotObject, Id::PriorityLotTest}},
     {"LotLodDistanceProbe", {Id::LotLodScoring, Id::LotDetailRequest}},
     {"LotVisibilityOverride", {Id::LotVisibilityCameraBiasJZ}},
+    {"LotCloudedSkip", {Id::LotMetricCall, Id::LotMetric}},
     {"FastCasSort", {Id::CasTriSort}},
     {"FastMemory", {Id::AllocGlobal, Id::AllocMmapFreeCall}},
     {"FastRecordCrc", {Id::RecordCrc, Id::RecordCrcTable}},

@@ -696,13 +696,16 @@ void DescribeParams(const Effect& fx, std::deque<std::string>& text, std::vector
         const Ann* type = FindAnn(un.ann, "ui_type");
         const std::string t = type && type->isString ? type->s : "";
         const Ann* hid = FindAnn(un.ann, "hidden");
-        if (FindAnn(un.ann, "source") || un.array || un.cols > 1)
-            p.kind = LooksParamKind::Source; // set by the runtime, or no control (matrix, array): the .fx's value
+        // ReShade's preset holds a matrix's or array's first element (type.components() values): read here when it fits
+        // the 4 values a parameter keeps, without a control. Larger matrices keep the .fx's value.
+        // shortcut: float3x3 / float4x4 presets values are ignored, widen the per-parameter values when one matters
+        if (FindAnn(un.ann, "source") || un.Comps() > 4)
+            p.kind = LooksParamKind::Source; // set by the runtime, or a matrix past 4 values: the .fx's value
         else if (un.base == kBool) p.kind = LooksParamKind::Bool;
         else if (t == "combo" || t == "radio" || t == "list") p.kind = LooksParamKind::Combo;
         else if (t == "color") p.kind = LooksParamKind::Color;
         else p.kind = un.base == kFloat ? LooksParamKind::Float : LooksParamKind::Int;
-        if (hid && (hid->isString ? hid->s == "true" : hid->f[0] != 0.0f)) p.flags |= kParamHidden;
+        if ((hid && (hid->isString ? hid->s == "true" : hid->f[0] != 0.0f)) || un.array || un.cols > 1) p.flags |= kParamHidden;
         if (t.empty() || t == "input") p.flags |= kParamField;
         const Ann* mn = FindAnn(un.ann, "ui_min");
         const Ann* mx = FindAnn(un.ann, "ui_max");
@@ -1029,6 +1032,11 @@ struct Live
     std::string error; // Create failed: not tried again until ReleaseGpu
     bool noRoom = false; // held back by the room check: asked again after kRoomRetryFrames
     unsigned noRoomAt = 0;
+    // per technique of the effect: the frame it last ran, and the ms left of its timeout annotation (from its start)
+    std::vector<unsigned> ranFrame;
+    std::vector<float> timeLeft;
+    unsigned helpersFrame = ~0u; // the frame the effect's always-on techniques ran
+    std::vector<char> listed; // per technique: the look lists it
 };
 constexpr unsigned kRoomRetryFrames = 300;
 RoomFn g_room = nullptr; // DefaultRoom
@@ -1111,8 +1119,46 @@ bool Run(const RunFrame& f, int index, const float* values, std::string* why)
     st.timerMs = f.timerMs; st.frametimeMs = f.frametimeMs; st.frame = f.frame; st.depthReady = f.depth != nullptr;
     st.wheel = f.wheel; st.overlayOpen = f.overlayOpen;
     UpdateSources(fx, live->regs, st);
+    // ReShade runs a technique annotated enabled = true whatever the preset lists, for its timeout's ms when it has one
+    // (runtime.cpp: load_current_preset, render_effects). Here: those of the files the look runs that the look does not
+    // list, once a frame, before the first technique of the file asked for in the frame (SuperDepth3D's Information_MW3D
+    // writes the texture MeshWarp3D reads; without it every pixel was tinted). A listed one runs at its own step, as in
+    // ReShade's order. Timeouts start again when the look changes or the effect comes back, as a preset load restarts them
+    std::vector<char> listed(fx.techniques.size(), 0);
+    if (f.listed)
+        for (int i : *f.listed)
+            if (i >= 0 && i < (int)g_current->techs.size() && g_current->techs[i]->fx.get() == &fx && g_current->techs[i]->tech < listed.size())
+                listed[g_current->techs[i]->tech] = 1;
+    const bool back = live->helpersFrame != (unsigned)f.frame && (unsigned)f.frame - live->helpersFrame > 1u;
+    if (live->ranFrame.size() != fx.techniques.size() || listed != live->listed || back)
+    {
+        live->listed = listed;
+        live->ranFrame.assign(fx.techniques.size(), ~0u);
+        live->timeLeft.assign(fx.techniques.size(), 0.0f);
+        for (size_t t = 0; t < fx.techniques.size(); ++t) live->timeLeft[t] = fx.techniques[t].timeoutMs;
+    }
+    auto timedOut = [&](size_t t) { return fx.techniques[t].timeoutMs > 0.0f && live->timeLeft[t] <= 0.0f; };
+    auto runOne = [&](size_t t) {
+        if (!live->inst.Run(f.dev, t, f.target, f.depth, live->regs)) return false;
+        live->ranFrame[t] = (unsigned)f.frame;
+        if (fx.techniques[t].timeoutMs > 0.0f) live->timeLeft[t] -= f.frametimeMs;
+        return true;
+    };
+    if (live->helpersFrame != (unsigned)f.frame)
+    {
+        live->helpersFrame = (unsigned)f.frame;
+        for (size_t t = 0; t < fx.techniques.size(); ++t)
+        {
+            const Technique& h = fx.techniques[t];
+            if (!h.enabledAlways || listed[t] || !h.reason.empty() || timedOut(t) || g_framePasses + (int)h.passes.size() > kMaxFramePasses) continue;
+            g_framePasses += (int)h.passes.size();
+            runOne(t);
+        }
+    }
+    if (live->ranFrame[u.tech] == (unsigned)f.frame || timedOut(u.tech)) return true;
+    if (g_framePasses + (int)passes > kMaxFramePasses) return fail("over the frame's limit of 256 passes");
     g_framePasses += (int)passes;
-    if (!live->inst.Run(f.dev, u.tech, f.target, f.depth, live->regs)) return fail("did not run");
+    if (!runOne(u.tech)) return fail("did not run");
     return true;
 }
 

@@ -314,7 +314,7 @@ public static partial class ModLibrary
     // the folder renamed, and its switched-off copy with it; the new relative path
     public static string RenameFolder(string docs, string rel, string name, IReadOnlyCollection<string>? locked = null)
     {
-        Engine.CheckWritable();
+        ModProfiles.CheckCanSwitch();
         var to = Path.Combine(Path.GetDirectoryName(rel) ?? "", CleanName(name));
         if (to.Equals(rel, StringComparison.Ordinal)) return rel;
         MoveWithOffCopy(docs, rel, to, caseOnly: to.Equals(rel, StringComparison.OrdinalIgnoreCase), locked: locked);
@@ -356,6 +356,7 @@ public static partial class ModLibrary
                 Directory.Move(offFrom, offTo);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Directory.Move(target, from); throw; }
+        Mods.Said("moved", docs, from, target);
         ModNotes.Move(Path.Combine("Mods", rel), Path.Combine("Mods", to), folder: true);
         ModMerge.Moved(docs, Path.Combine("Mods", rel), Path.Combine("Mods", to), folder: true);
     }
@@ -363,7 +364,7 @@ public static partial class ModLibrary
     // only an empty folder (no file in it or in its switched-off copy): a mod is never deleted with its folder
     public static void DeleteFolder(string docs, string rel)
     {
-        Engine.CheckWritable();
+        ModProfiles.CheckCanSwitch();
         var full = Under(docs, rel);
         var off = Path.Combine(Mods.Disabled(docs), rel);
         if (HasFiles(full) || HasFiles(off)) throw new SetupException("This folder still has files. Move or remove them first.");
@@ -372,25 +373,35 @@ public static partial class ModLibrary
         static bool HasFiles(string d) => Directory.Exists(d) && Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories).Any();
     }
 
+    // (the file has moved: notes that can't be written now are logged, and the merge record still follows)
+    static void NotesFollow(string from, string to)
+    {
+        try { ModNotes.Move(from, to); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Engine.Log(e); }
+    }
+
     static void Mine(ModFile m)
     {
         if (m.Locked || m.FileType != "package") throw new SetupException("The launcher can't move, rename or remove this file.");
-        Engine.CheckWritable();
+        ModProfiles.CheckCanSwitch();
     }
 
     // to another folder under Mods (relative to Mods; "" is Mods itself), on or off as it was
     public static ModFile Move(ModFile m, string docs, string folderRel)
     {
         Mine(m);
+        // (a list read before another change: the file is elsewhere now, and "already there" would hide that)
+        if (!File.Exists(m.Path)) throw new SetupException("A mod moved since this page was shown, so nothing was moved. Try again.");
         var rel = Path.Combine("Mods", folderRel, m.Name);
         if (rel.Equals(m.Rel, StringComparison.OrdinalIgnoreCase)) return m;
         Under(docs, folderRel);
         string onDir = Path.Combine(docs, "Mods", folderRel), offDir = Path.Combine(Mods.Disabled(docs), folderRel);
         var target = m.Enabled ? Mods.Free(Path.Combine(onDir, m.Name), offDir) : Mods.Free(Path.Combine(offDir, m.Name), onDir);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        File.Move(m.Path, target);
+        Fs.Retry(() => File.Move(m.Path, target)); // (a file just added: the antivirus may still hold it)
         var moved = m with { Path = target, Rel = Path.Combine("Mods", folderRel, Path.GetFileName(target)) };
-        ModNotes.Move(m.Rel, moved.Rel);
+        Mods.Said("moved", docs, m.Path, target);
+        NotesFollow(m.Rel, moved.Rel);
         ModMerge.Moved(docs, m.Rel, moved.Rel);
         return moved;
     }
@@ -410,9 +421,10 @@ public static partial class ModLibrary
         var other = docs is null ? null : m.Enabled ? Path.Combine(Mods.Disabled(docs), Path.GetRelativePath("Mods", rel)) : Path.Combine(docs, rel);
         if ((File.Exists(target) || other is not null && File.Exists(other)) && !name.Equals(m.Name, StringComparison.OrdinalIgnoreCase))
             throw new SetupException("A file with that name already exists here.");
-        File.Move(m.Path, target);
+        Fs.Retry(() => File.Move(m.Path, target));
+        Mods.Said("moved", docs, m.Path, target);
         var moved = m with { Path = target, Rel = rel };
-        ModNotes.Move(m.Rel, moved.Rel);
+        NotesFollow(m.Rel, moved.Rel);
         if (docs is not null) ModMerge.Moved(docs, m.Rel, moved.Rel);
         return moved;
     }
@@ -422,34 +434,21 @@ public static partial class ModLibrary
     {
         Mine(m);
         Recycle(m.Path);
+        Mods.Said("recycled", ModMerge.DocsOf(m), m.Path, "Recycle Bin");
         ModNotes.Forget(m.Rel);
-    }
-
-    // copies of the files the player picked, into a folder under Mods; the new paths
-    public static List<string> Add(string docs, string folderRel, IEnumerable<string> files)
-    {
-        Engine.CheckWritable();
-        var dir = Under(docs, folderRel);
-        Directory.CreateDirectory(dir);
-        var added = new List<string>();
-        foreach (var f in files.Where(f => f.EndsWith(".package", StringComparison.OrdinalIgnoreCase)))
-        {
-            var target = Mods.Free(Path.Combine(dir, Path.GetFileName(f)));
-            File.Copy(f, target);
-            added.Add(target);
-        }
-        return added;
     }
 
     // (a file, or a whole folder: a save)
     public static void Recycle(string path) => Recycle(path, FOF_WANTNUKEWARNING);
+    // the launcher's window: Windows' question before a delete for good belongs to it, in front, never hidden behind it
+    public static IntPtr Owner { get; set; }
     // never asks: what the Recycle Bin can't take (it is off, or full) is deleted. Only for what the launcher made by itself.
     public static void RecycleQuiet(string path) => Recycle(path, 0);
     static void Recycle(string path, ushort ask)
     {
         if (!File.Exists(path) && !Directory.Exists(path)) return;
         // (Windows asks before it deletes for good a file the Recycle Bin can't take: a network folder, a file too big)
-        var op = new SHFILEOPSTRUCT { wFunc = FO_DELETE, pFrom = Path.GetFullPath(path) + "\0\0", fFlags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | ask) };
+        var op = new SHFILEOPSTRUCT { hwnd = ask == 0 ? IntPtr.Zero : Owner, wFunc = FO_DELETE, pFrom = Path.GetFullPath(path) + "\0\0", fFlags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | ask) };
         var r = SHFileOperation(ref op);
         if (r != 0 || op.fAnyOperationsAborted || File.Exists(path) || Directory.Exists(path)) throw new SetupException("Windows couldn't move the file to the Recycle Bin.");
     }
@@ -484,7 +483,7 @@ public static partial class ModLibrary
         {
             foreach (var line in File.ReadAllLines(cfg))
             {
-                var t = line.Trim();
+                var t = Regex.Replace(line, "#.*$", "").Trim(); // (a comment after the folder, as the game reads it)
                 if (!t.StartsWith("PackedFile", StringComparison.OrdinalIgnoreCase)) continue;
                 var glob = t["PackedFile".Length..].Trim().Replace('\\', '/');
                 if (glob.Length == 0) continue;
@@ -494,5 +493,15 @@ public static partial class ModLibrary
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
         // rel: relative to Mods ("Packages\NRaas\x.package")
         return rel => patterns.Any(p => p.IsMatch(rel.Replace('\\', '/')));
+    }
+
+    // The Priority Mods\Resource.cfg loads a package with, read as the conflict scan reads it (rel as LoadedBy's; 0 when no
+    // line reaches it). Null when there is no Resource.cfg or it can't be read.
+    public static Func<string, int>? PriorityOf(string docs)
+    {
+        List<ModConflicts.Directive> dirs;
+        try { dirs = ModConflicts.ParseResourceCfg(File.ReadAllText(Path.Combine(docs, "Mods", "Resource.cfg"))); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        return rel => ModConflicts.LoadKey(dirs, rel.Replace('\\', '/')) is { } k ? -k.Item1 : 0;
     }
 }
