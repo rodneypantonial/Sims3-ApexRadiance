@@ -9,7 +9,7 @@ public static class Gpu
 {
     public static readonly Version Needed = new(1, 3);
 
-    // The extensions DXVK 3.1.1 marks required (src/dxvk/dxvk_device_info.cpp, ENABLE_EXT / ENABLE_EXT_FEATURE with true). Setup
+    // The extensions DXVK 3.2.1 marks required (src/dxvk/dxvk_device_info.cpp, ENABLE_EXT / ENABLE_EXT_FEATURE with true). Setup
     // installs DXVK's latest release: check this list again when DXVK publishes a new version. Setup asks the 64-bit driver; the
     // game's 32-bit DXVK asks the 32-bit one, which ships with it.
     public static readonly string[] DxvkExtensions =
