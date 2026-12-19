@@ -7,9 +7,10 @@ The Sims 3 (6,462 shaders) had 6,464 shader library nodes of 12808 bytes, 79 MiB
 With 4 inline entries a list that grows past 4 moves to the heap (small_vector::reserve).
 ---
 diff --git a/src/dxvk/dxvk_pipelayout.h b/src/dxvk/dxvk_pipelayout.h
+index 80cd0d24..69944ec2 100644
 --- a/src/dxvk/dxvk_pipelayout.h
 +++ b/src/dxvk/dxvk_pipelayout.h
-@@ -1859,7 +1859,9 @@
+@@ -1859,7 +1859,9 @@ namespace dxvk {
      constexpr static uint32_t MaxSets = DxvkPipelineLayoutKey::MaxSets;
      constexpr static uint32_t MaxStages = 6u;
  

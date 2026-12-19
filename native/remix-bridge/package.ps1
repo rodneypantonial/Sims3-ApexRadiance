@@ -5,9 +5,9 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $out = Join-Path $here 'out'
 $src = Join-Path $here 'src'
-$dxvkVer = '3.1.1'
-$dxvkTarSha = '40565B4A724AADC4433FA4E010B4B23916D9B1F1BAEEE64E17186DB94F54E608'
-$dxvkDllSha = 'C126316F7478EAFF1AD8087702EDA5930F2400187B9C8B3592219C34F6632780'
+$dxvkVer = '3.2.1'
+$dxvkTarSha = '18798917339C189A6B310F7F72A52FB85BBFFC3B2C947B7934B5D271E522405C'
+$dxvkDllSha = '4DFA75535232D7197E20D03A04E4929883D0C8090338CD3D6A9D611D9BEDB3DB'
 
 foreach ($f in 'd3d9.dll', '.trex\NvRemixBridge.exe') {
     if (-not (Test-Path (Join-Path $out $f))) { throw "missing out\${f}: run build.cmd first" }

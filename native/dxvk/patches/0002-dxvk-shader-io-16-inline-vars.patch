@@ -8,9 +8,10 @@ shader objects are 5896 bytes each (37 MiB); their inputs hold at most 16 variab
 15, so with 16 inline nothing moves to the heap and each shader object is 2304 bytes smaller.
 ---
 diff --git a/src/dxvk/dxvk_shader_io.h b/src/dxvk/dxvk_shader_io.h
+index 602610aa..e27b6cc0 100644
 --- a/src/dxvk/dxvk_shader_io.h
 +++ b/src/dxvk/dxvk_shader_io.h
-@@ -133,7 +133,10 @@
+@@ -133,7 +133,10 @@ namespace dxvk {
  
    private:
  
